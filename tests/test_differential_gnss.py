@@ -1,10 +1,12 @@
 from dataclasses import replace
 from importlib.util import find_spec
+from itertools import count
 from pathlib import Path
 import sys
 
 import numpy as np
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -78,7 +80,10 @@ class DifferentialGnssTests(unittest.TestCase):
 
     @unittest.skipUnless(find_spec('rclpy') and find_spec('evtol_sim_interfaces'),
                          'requires a built ROS 2 workspace')
-    def test_ros_epoch_round_trip_keeps_base_stamp_and_covariance(self):
+    @patch('evtol_simulation.backend.time')
+    def test_ros_epoch_round_trip_keeps_base_stamp_and_covariance(self, mock_clock):
+        # Manual ticks represent distinct samples even on a coarse Windows clock.
+        mock_clock.time_ns.side_effect = count(1_700_000_000_000_000_000, 100_000_000)
         from evtol_perception_interfaces.msg import ReferenceOrigin
         from evtol_sim_interfaces.msg import DifferentialGnssObservations
         import rclpy
