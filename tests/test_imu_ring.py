@@ -61,3 +61,27 @@ class ImuHistoryTests(unittest.TestCase):
         self.publish(1,1_000_000_000);self.reader.read()
         self.publish(2,900_000_000)
         with self.assertRaisesRegex(RuntimeError,'clock reset'):self.reader.read()
+
+    def test_empty_target_slot_recovers_on_next_eligible_real_sample(self):
+        self.reader.latency = 10_000_000
+        self.publish(1, 1_000_000_000)
+        self.assertIsNone(self.reader.read())
+        self.publish(2, 1_020_000_000)
+        self.assertEqual(self.reader.read()[0], 1_000_000_000)
+        self.publish(3, 1_040_000_000)
+        self.assertEqual(self.reader.read()[0], 1_020_000_000)
+        self.assertIsNone(self.reader.read())
+        self.publish(4, 1_060_000_000)
+        self.assertEqual(self.reader.read()[0], 1_040_000_000)
+
+    def test_native_sample_and_bridge_drain_clocks_are_preserved(self):
+        self.reader.trace_now_ns = lambda: 2_000_000_050
+        self.publish(1, 1_000_000_000)
+        offset = HEADER.size + SLOT.size
+        struct.pack_into('<QQ', self.writer, offset + 104, 20_000_000, 10_000_000)
+        self.assertIsNone(self.reader.read())
+        self.publish(2, 1_110_000_000)
+        ns, data = self.reader.read()
+        self.assertEqual(ns, 1_000_000_000)
+        self.assertEqual(data['_latency_imu_source_ns'], 2_000_000_000)
+        self.assertEqual(data['_latency_imu_acquired_ns'], 2_000_000_050)

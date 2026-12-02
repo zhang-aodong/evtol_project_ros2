@@ -5,11 +5,11 @@ from pathlib import Path
 import tempfile
 
 import yaml
+from .options import ABSOLUTE_MODES, DIFFERENTIAL_MODES, options
 
 
 MODULES = {
-    "gnss_imu": "evtol_localization.absolute_node",
-    "gnss_imu_5g": "evtol_localization.absolute_node",
+    **dict.fromkeys(ABSOLUTE_MODES, "evtol_localization.absolute_node"),
     "camera_imu": "evtol_localization.vio_node",
 }
 
@@ -26,11 +26,17 @@ def estimator_module(settings):
     return MODULES[mode]
 
 
-def experiment_config(base, mode, fused, outage):
+def experiment_config(base, mode, fused, outage, landing_plane=None, imu_buffer_ms=None):
     settings = deepcopy(base)
     loc = settings.setdefault("localization", {})
     loc.update(enabled=True, mode=mode, estimator='absolute' if mode!='camera_imu' else 'vio',
                state_source='fused' if fused else 'truth')
+    if landing_plane is not None:
+        loc.setdefault('landing_height', {}).update(enabled=True, plane_z_enu_m=landing_plane)
+    elif mode not in DIFFERENTIAL_MODES[1:] and 'landing_height' in loc:
+        loc['landing_height']['enabled'] = False
+    if imu_buffer_ms is not None:
+        loc['imu_buffer_ms'] = imu_buffer_ms
     if outage:
         if mode == "camera_imu":
             raise ValueError("Camera/IMU mode has no GNSS updates to mask")
@@ -40,7 +46,6 @@ def experiment_config(base, mode, fused, outage):
             segments=[dict(start_s=40.,end_s=60.,mode='dropout',bias_enu_m=[0.,0.,0.])])
     settings["state"]["source"] = "fused" if fused else "truth"
     estimator_module(settings)
-    from .options import options
     settings['localization']=options(loc)
     return settings
 
@@ -51,10 +56,12 @@ def main():
     parser.add_argument("--mode", choices=MODULES, required=True)
     parser.add_argument("--fused", action="store_true")
     parser.add_argument("--outage", action="store_true")
+    parser.add_argument("--landing-plane-z-enu-m", type=float)
+    parser.add_argument("--imu-buffer-ms", type=float)
     args = parser.parse_args()
     path = args.config.resolve()
     settings = experiment_config(yaml.safe_load(path.read_text(encoding="utf-8-sig")),
-                                 args.mode, args.fused, args.outage)
+                                 args.mode, args.fused, args.outage, args.landing_plane_z_enu_m, args.imu_buffer_ms)
     root = Path(settings.get("project_root", path.parent.parent)).resolve()
     settings["project_root"] = str(root)
     parent = root / "data" / "launch_runs"

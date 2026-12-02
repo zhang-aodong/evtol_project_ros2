@@ -10,5 +10,6 @@ setup(name='evtol_simulation', version='0.1.0', packages=find_packages(),
       description='AirSim sensor publishers and independent acceptance checks', license='Apache-2.0',
       entry_points={'console_scripts': [
           'sensor_node = evtol_simulation.sensor_node:main',
+          'differential_gnss_solver = evtol_simulation.differential_ros:main',
           'validate_sensors = evtol_simulation.validation:main',
           'preflight = evtol_simulation.preflight:main']})

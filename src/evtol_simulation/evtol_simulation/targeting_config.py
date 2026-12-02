@@ -4,6 +4,11 @@ def configure(simulation,targeting):
     s=targeting.get('surround',{})
     simulation['namespace']=targeting['namespace'];simulation['airsim'].update(targeting['airsim'])
     simulation['localization']=deepcopy(targeting.get('localization',{}))
+    buffer_ms = simulation['localization'].get('imu_buffer_ms')
+    if buffer_ms is not None:
+        if type(buffer_ms) not in (int, float) or not 0 <= buffer_ms <= 500:
+            raise ValueError('imu_buffer_ms must be between 0 and 500 ms')
+        simulation['imu']['buffer_latency_s'] = buffer_ms / 1000.
     if not s.get('enabled',False):return simulation
     simulation['native_kinematics']=True;simulation['rates']['truth']=float(s.get('state_sample_hz',50.))
     camera=simulation['camera'];primary=s['cameras'][0]

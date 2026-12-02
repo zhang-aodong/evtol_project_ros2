@@ -32,7 +32,8 @@ class MergeContracts(unittest.TestCase):
         self.assertEqual(default['estimator'], 'absolute')
         self.assertEqual((default['fix_profile'], default['fiveg_profile']), ('standalone', 'moderate'))
         self.assertEqual(estimator_module(base), 'evtol_localization.absolute_node')
-        for mode in ('gnss_imu', 'gnss_imu_5g', 'camera_imu'):
+        for mode in ('gnss_imu', 'gnss_imu_5g', 'camera_imu',
+                      'dgnss_imu', 'dgnss_imu_5g', 'dgnss_imu_5g_lidar_camera'):
             value = experiment_config(base, mode, False, False)
             self.assertTrue(estimator_module(value).endswith('vio_node' if mode=='camera_imu' else 'absolute_node'))
         with self.assertRaises(ValueError):
@@ -61,7 +62,8 @@ class MergeContracts(unittest.TestCase):
         module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
         base = self.settings()
         variants = [base] + [experiment_config(base, mode, False, False)
-                            for mode in ('gnss_imu', 'gnss_imu_5g', 'camera_imu')]
+                            for mode in ('gnss_imu', 'gnss_imu_5g', 'camera_imu',
+                      'dgnss_imu', 'dgnss_imu_5g', 'dgnss_imu_5g_lidar_camera')]
         for settings in variants:
             # Stub only file I/O; inspect the actual process construction path.
             from unittest.mock import patch
@@ -111,7 +113,8 @@ class MergeContracts(unittest.TestCase):
         spec = importlib.util.spec_from_file_location('ego_replay_launch',
             ROOT/'src/evtol_bringup/launch/ego_localization_replay.launch.py')
         launch = importlib.util.module_from_spec(spec); spec.loader.exec_module(launch)
-        for mode in ('gnss_imu', 'gnss_imu_5g', 'camera_imu'):
+        for mode in ('gnss_imu', 'gnss_imu_5g', 'camera_imu',
+                      'dgnss_imu', 'dgnss_imu_5g', 'dgnss_imu_5g_lidar_camera'):
             c = self.settings(); c['localization'].update(mode=mode, estimator='legacy')
             expected = 'evtol_localization.' + ('vio_node' if mode=='camera_imu' else 'absolute_node')
             context = LaunchContext(); context.launch_configurations['config'] = 'test.yaml'

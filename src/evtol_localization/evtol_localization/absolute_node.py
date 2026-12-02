@@ -1,4 +1,4 @@
-"""ROS 2 adapter for AirSim ego GNSS/IMU and optional 5G-A localization."""
+"""ROS 2 adapter for absolute navigation and optional exteroceptive updates."""
 import time
 import json
 from collections import deque
@@ -13,14 +13,19 @@ from nav_msgs.msg import Odometry, Path
 from geometry_msgs.msg import PoseStamped
 from std_msgs.msg import String
 from rosgraph_msgs.msg import Clock
-from sensor_msgs.msg import Imu, NavSatFix
+from sensor_msgs.msg import Imu, NavSatFix, NavSatStatus
 from evtol_perception_interfaces.msg import ReferenceOrigin
 from evtol_sim_interfaces.msg import FiveGObservations
 from evtol_simulation.coordinates import matrix_quaternion
+from evtol_simulation.localization_trace import LocalizationTrace
 from evtol_targeting.common import args_config, Health, LATCHED, header, ns, put, xyz, clone
 
 from .absolute import ImuSample, RangeLink, SessionMap, Settings, Timeline, geodetic, vector3
-from .options import options, fault_at
+from .landing_reference import LandingReference
+from .options import ABSOLUTE_MODES, DIFFERENTIAL_MODES, options, fault_at
+
+
+RADIO_MODES = ('gnss_imu_5g', 'dgnss_imu_5g', 'dgnss_imu_5g_lidar_camera')
 
 
 class AbsoluteNode(Node):
@@ -30,14 +35,24 @@ class AbsoluteNode(Node):
         self.base_frame = self.root[1:] + '/base_link'
         self.options = options(config.get('localization'))
         self.mode = self.options['mode']
-        if self.mode not in ('gnss_imu', 'gnss_imu_5g'):
+        if self.mode not in ABSOLUTE_MODES:
             raise ValueError('unsupported absolute localization mode')
+        exteroceptive = (self.options.get('exteroceptive', {})
+                         if self.mode == 'dgnss_imu_5g_lidar_camera' else {})
+        landing = (self.options.get('landing_height', {})
+                   if self.mode in ('dgnss_imu_5g', 'dgnss_imu_5g_lidar_camera') else {})
+        self.landing_reference = LandingReference() if landing.get('enabled') else None
         filter_options = dict(self.options['absolute'])
+        if exteroceptive.get('camera_enabled'):
+            # The RGB publisher holds a 350 ms capture-order window. Retain
+            # margin for image transport and matching while IMU output stays live.
+            filter_options['history_s'] = max(.75, filter_options['history_s'])
         if self.options['gnss_fault']['enabled']:
             # The shared fault schedule takes precedence over the branch's
             # older first-IMU-relative experiment mask.
             filter_options.pop('gnss_outage_s', None)
         self.cfg = Settings(**filter_options)
+        self.effective_filter_options = filter_options
         self.timeline = Timeline(self.cfg)
         self.timeout = float(config['state']['timeout_s'])
         self.origin = self.home = self.frame = None
@@ -49,6 +64,7 @@ class AbsoluteNode(Node):
         self.resets = 0
         self.last_reset = ''
         self.flight_ns = None
+        self.flight_phases = deque(maxlen=32)
         self.path = deque(maxlen=20000)
         self.last_path_ns = 0
         self.publish_times = deque(maxlen=1000)
@@ -56,6 +72,8 @@ class AbsoluteNode(Node):
         self.recoveries = []
         self.pending_recovery = None
         self.health = Health(self, self.root + '/ego_localization')
+        self.latency_trace = LocalizationTrace(self, self.root)
+        self.exteroceptive = None
         self.pub = self.create_publisher(Odometry, config['state']['fused_topic'], qos_profile_sensor_data)
         self.path_pub = self.create_publisher(Path, self.root + '/localization/path', LATCHED)
         self.status_pub = self.create_publisher(String, self.root + '/localization/status', 10)
@@ -65,11 +83,16 @@ class AbsoluteNode(Node):
         self.create_subscription(NavSatFix, '/simulation/geodetic_reference', self.on_home, LATCHED)
         self.create_subscription(Clock, '/clock', self.on_clock, qos_profile_sensor_data)
         self.create_subscription(Imu, self.root + '/imu/data', self.on_imu, qos_profile_sensor_data)
-        self.create_subscription(NavSatFix, self.root + '/gnss/fix', self.on_fix, qos_profile_sensor_data)
+        fix_suffix = '/gnss/differential_fix' if self.mode in DIFFERENTIAL_MODES else '/gnss/fix'
+        self.create_subscription(NavSatFix, self.root + fix_suffix, self.on_fix, qos_profile_sensor_data)
         self.create_subscription(String, self.root + '/control/flight_status', self.on_flight, LATCHED)
-        if self.mode == 'gnss_imu_5g':
+        if self.mode in RADIO_MODES:
             self.create_subscription(FiveGObservations, self.root + '/five_ga/observations',
                                      self.on_radio, qos_profile_sensor_data)
+        if exteroceptive.get('camera_enabled') or exteroceptive.get('lidar_enabled') or landing.get('enabled'):
+            from .exteroceptive_node import ExteroceptiveInputs
+
+            self.exteroceptive = ExteroceptiveInputs(self, config, exteroceptive, landing)
         self.create_timer(.2, self.report, clock=RclClock(clock_type=ClockType.STEADY_TIME))
 
     def reset(self, reason):
@@ -80,6 +103,11 @@ class AbsoluteNode(Node):
         self.last_reset = reason
         self.health.last = None
         self.flight_ns = None
+        self.flight_phases.clear()
+        if self.landing_reference is not None:
+            self.landing_reference.clear()
+        if self.exteroceptive is not None:
+            self.exteroceptive.reset()
         self.path.clear()
         self.last_path_ns = 0
         self.publish_times.clear()
@@ -91,11 +119,21 @@ class AbsoluteNode(Node):
     def on_flight(self, msg):
         try:
             value = json.loads(msg.data)
-            if (value.get('session_id') == self.session and value.get('phase') in ('takeoff', 'flying')
-                    and self.flight_ns is None):
+            if not isinstance(value, dict) or value.get('session_id') != self.session:
+                return
+            phase, stamp = value.get('phase'), value.get('stamp_ns')
+            if isinstance(stamp, int) and isinstance(phase, str) and stamp >= self.epoch and stamp > 0:
+                if not self.flight_phases or stamp >= self.flight_phases[-1][0]:
+                    self.flight_phases.append((stamp, phase))
+            if phase in ('takeoff', 'flying') and self.flight_ns is None:
                 self.flight_ns = value.get('takeoff_stamp_ns') or value.get('stamp_ns') or self.sim_now
         except (ValueError, TypeError):
             pass
+
+    def is_landing(self, stamp):
+        phase = next((phase for transition, phase in reversed(self.flight_phases)
+                      if transition <= stamp), None)
+        return phase == 'landing'
 
     def fault_base(self):
         return self.flight_ns if self.options['gnss_fault']['time_base'] == 'flight' else self.epoch
@@ -154,6 +192,7 @@ class AbsoluteNode(Node):
         return inserted
 
     def on_imu(self, msg):
+        received_wall = self.latency_trace.now_ns() if self.latency_trace.enabled else None
         try:
             if msg.angular_velocity_covariance[0] < 0 or msg.linear_acceleration_covariance[0] < 0:
                 raise ValueError('missing angular velocity or specific force')
@@ -174,6 +213,10 @@ class AbsoluteNode(Node):
                         self.publish_state(s)
         except (ValueError, np.linalg.LinAlgError) as exc:
             self.health.error(exc)
+        finally:
+            if received_wall is not None:
+                self.latency_trace.emit('estimator_receive', ns(msg.header.stamp), self.session,
+                                        observed_ns=received_wall)
 
     def on_fix(self, msg):
         t = ns(msg.header.stamp)
@@ -199,6 +242,14 @@ class AbsoluteNode(Node):
                     data = (data[0] + np.asarray(bias), data[1])
         except ValueError:
             data = 'invalid_coordinates_or_covariance'
+        if self.landing_reference is not None and t >= self.epoch and t > 0:
+            outage = self.cfg.gnss_outage_s
+            elapsed = (t - self.timeline.first_imu) * 1e-9
+            masked = outage and self.timeline.first_imu and outage[0] <= elapsed < outage[1]
+            independent = (isinstance(data, tuple) and mode == 'normal' and not masked
+                           and msg.status.status == NavSatStatus.STATUS_GBAS_FIX
+                           and msg.position_covariance_type == NavSatFix.COVARIANCE_TYPE_KNOWN)
+            self.landing_reference.add(t, data if independent else None)
         self.add('fix', msg, data)
 
     def on_radio(self, msg):
@@ -228,6 +279,10 @@ class AbsoluteNode(Node):
         msg.pose.covariance = pose_cov.ravel().tolist()
         msg.twist.covariance = twist_cov.ravel().tolist()
         self.pub.publish(msg)
+        if self.latency_trace.enabled:
+            published_wall = self.latency_trace.now_ns()
+            self.latency_trace.emit('estimator_publish', s.t, self.session,
+                                    observed_ns=published_wall, imu_stamp_ns=s.imu_t)
         self.published = s.t
         self.publish_times.append(time.monotonic())
         if self.pending_recovery is not None and s.last_fix >= self.pending_recovery:
@@ -244,6 +299,10 @@ class AbsoluteNode(Node):
         s = self.timeline.state
         age = (self.sim_now - self.published) * 1e-9 if self.sim_now and self.published else None
         filter_age = (self.sim_now - s.t) * 1e-9 if self.sim_now and s.fixed else None
+        last_absolute = max(s.last_fix, s.last_range)
+        last_exteroceptive = max(s.last_lidar, s.last_camera, s.last_landing_height)
+        absolute_fresh = bool(last_absolute and (s.t - last_absolute) * 1e-9 <= self.timeout)
+        exteroceptive_fresh = bool(last_exteroceptive and (s.t - last_exteroceptive) * 1e-9 <= self.timeout)
         if self.origin is None:
             status = 'waiting_session_origin'
         elif self.home is None:
@@ -252,23 +311,28 @@ class AbsoluteNode(Node):
             status = 'waiting_imu_attitude_and_valid_fix'
         elif time.monotonic() - self.last_imu_wall > self.timeout or (filter_age is not None and filter_age > self.timeout):
             status = 'stale'
-        elif (s.t - max(s.last_fix, s.last_range)) * 1e-9 > self.timeout:
-            status = 'inertial_only'
-        else:
+        elif absolute_fresh:
             status = 'tracking'
+        else:
+            status = 'exteroceptive_aiding' if exteroceptive_fresh else 'inertial_only'
         self.health.details = dict(mode=self.mode, filter_status=status, session=self.session,
                                    state_stamp_ns=self.published, state_age_sim_s=age, filter_age_sim_s=filter_age,
                                    accepted_fix_stamp_ns=s.last_fix, accepted_range_stamp_ns=s.last_range,
+                                   accepted_lidar_stamp_ns=s.last_lidar, accepted_camera_stamp_ns=s.last_camera,
+                                   accepted_landing_height_stamp_ns=s.last_landing_height,
+                                   absolute_update_fresh=absolute_fresh, exteroceptive_update_fresh=exteroceptive_fresh,
                                    fix_correction_m=s.fix_jump, resets=self.resets, last_reset=self.last_reset)
         self.health.details.update({'received_' + k + '_ns': v for k, v in self.timeline.last_received.items()})
         self.health.details.update({k: v for k, v in self.timeline.counts.items() if v})
+        if self.exteroceptive is not None and self.exteroceptive.landing_candidate is not None:
+            self.health.details['landing_height_candidate'] = self.exteroceptive.landing_candidate
         span = self.publish_times[-1] - self.publish_times[0] if len(self.publish_times) > 1 else 0.
         report = dict(self.health.details, status=status, estimator='absolute', session_id=self.session,
                       stamp_ns=self.sim_now, state_age_s=age,
                       publish_hz=(len(self.publish_times)-1)/span if span else 0.,
                       gnss_fault_time_base_ns=self.fault_base(), gnss_fault_mode=self.gnss_fault_mode,
                       recovery_events=self.recoveries, truth_used_for_estimation=False,
-                      counts=dict(self.timeline.counts), effective_filter_config=self.options['absolute'])
+                      counts=dict(self.timeline.counts), effective_filter_config=self.effective_filter_options)
         self.status_pub.publish(String(data=json.dumps(report, allow_nan=False)))
         if status in ('stale', 'inertial_only'):
             self.health.last_error = status
@@ -279,6 +343,11 @@ class AbsoluteNode(Node):
                 and now - self.last_stalled_report > 1.):
             self.health.emit()
             self.last_stalled_report = now
+
+    def destroy_node(self):
+        if self.exteroceptive is not None:
+            self.exteroceptive.close()
+        return super().destroy_node()
 
 
 def main(args=None):

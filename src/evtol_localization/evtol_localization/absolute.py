@@ -7,12 +7,14 @@ import math
 
 import numpy as np
 
-from evtol_simulation.coordinates import quaternion_matrix
+from evtol_simulation.coordinates import matrix_quaternion, quaternion_matrix
 from evtol_simulation.gnss_model import enu_to_ecef_matrix, geodetic_to_ecef
 
 
 I3 = np.eye(3)
 I15 = np.eye(15)
+# 0.999 chi-square thresholds indexed by the retained measurement rank.
+NIS_LIMIT = (0., 10.83, 13.82, 16.27, 18.47, 20.52, 22.46)
 GRAVITY = 9.80665
 G_ENU = np.array([0., 0., -GRAVITY])
 # Error-state order: ENU position, ENU velocity, right/body attitude error,
@@ -38,6 +40,12 @@ def exp_rotation(v):
     a = np.sinc(angle / np.pi)
     b = 0.5 * np.sinc(angle / (2 * np.pi)) ** 2
     return I3 + a * k + b * (k @ k)
+
+
+def log_rotation(rotation):
+    q = matrix_quaternion(rotation)
+    magnitude = np.linalg.norm(q[:3])
+    return q[:3] * (2 * np.arctan2(magnitude, q[3]) / magnitude if magnitude > 1e-12 else 2.)
 
 
 def geodetic(values):
@@ -124,6 +132,31 @@ class RangeLink:
     valid: bool
 
 
+@dataclass(frozen=True)
+class RelativePose:
+    anchor_stamp: int
+    position: np.ndarray
+    rotation: np.ndarray
+    covariance: np.ndarray
+    projection: object = None
+
+
+@dataclass(frozen=True)
+class CameraDirection:
+    anchor_stamp: int
+    direction: np.ndarray
+    lever: np.ndarray
+    sigma: float
+
+
+@dataclass(frozen=True)
+class PoseClone:
+    sensor: str
+    stamp: int
+    position: np.ndarray
+    rotation: np.ndarray
+
+
 @dataclass
 class State:
     t: int = 0
@@ -138,8 +171,12 @@ class State:
     P: object = None
     last_fix: int = 0
     last_range: int = 0
+    last_lidar: int = 0
+    last_camera: int = 0
+    last_landing_height: int = 0
     fix_jump: float = 0.
     static_samples: tuple = ()
+    clones: tuple = ()
 
     # History snapshots share arrays. All state transitions replace arrays;
     # never update a shared array in place.
@@ -178,13 +215,24 @@ class State:
             # Simpson integration of the positive-semidefinite noise integrand.
             half = I15 + .5 * a + .125 * a2
             q = dt / 6 * (noise + 4 * (half @ noise @ half.T) + phi @ noise @ phi.T)
-            covariance = phi @ self.P @ phi.T + q
+            if self.clones:
+                transition = np.eye(len(self.P))
+                transition[:15, :15] = phi
+                covariance = transition @ self.P @ transition.T
+                covariance[:15, :15] += q
+            else:
+                covariance = phi @ self.P @ phi.T + q
             self.P = .5 * (covariance + covariance.T)
 
     def observe(self, residual, h, covariance, limit, robust=False):
+        if h.shape[1] == 15 and self.clones:
+            h = np.pad(h, ((0, 0), (0, len(self.P)-15)))
         projected = h @ self.P @ h.T
         innovation = projected + covariance
-        inv = np.linalg.inv(innovation)
+        try:
+            inv = np.linalg.inv(innovation)
+        except np.linalg.LinAlgError:
+            return False
         nis = float(residual @ inv @ residual)
         if not np.isfinite(nis) or nis > limit:
             return False
@@ -198,13 +246,124 @@ class State:
         self.rot = self.rot @ exp_rotation(delta[ATT])
         self.ba = self.ba + delta[BA]
         self.bg = self.bg + delta[BG]
-        joseph = I15 - gain @ h
+        identity = np.eye(len(self.P)) if self.clones else I15
+        joseph = identity - gain @ h
         updated = joseph @ self.P @ joseph.T + gain @ covariance @ gain.T
-        reset = I15.copy()
+        reset = identity.copy()
         reset[ATT, ATT] -= .5 * skew(delta[ATT])
+        clones = []
+        for i, clone in enumerate(self.clones):
+            start = 15 + 6*i
+            dp = delta[start:start+3]
+            angular = slice(start+3, start+6)
+            dr = delta[angular]
+            clones.append(PoseClone(clone.sensor, clone.stamp,
+                                    clone.position + dp, clone.rotation @ exp_rotation(dr)))
+            reset[angular, angular] -= .5 * skew(dr)
+        self.clones = tuple(clones)
         p = reset @ updated @ reset.T
         self.P = .5 * (p + p.T)
         return True
+
+    def drop_clone(self, number):
+        keep = np.ones(len(self.P), dtype=bool)
+        start = 15 + 6*number
+        keep[start:start+6] = False
+        self.P = self.P[np.ix_(keep, keep)]
+        self.clones = self.clones[:number] + self.clones[number+1:]
+
+    def relative_update(self, sensor, observation):
+        if not self.fixed:
+            return 'waiting_fix'
+        number = next((i for i, clone in enumerate(self.clones) if clone.sensor == sensor), None)
+        if observation is None:
+            if number is not None:
+                self.drop_clone(number)
+            selection = np.r_[0:3, 6:9]
+            cross = self.P[:, selection]
+            self.P = np.block([[self.P, cross], [cross.T, self.P[np.ix_(selection, selection)]]])
+            self.clones += (PoseClone(sensor, self.t, self.pos, self.rot),)
+            return 'anchor'
+        if number is None or self.clones[number].stamp != observation.anchor_stamp:
+            return 'missing_anchor'
+        clone = self.clones[number]
+        reason = (self.relative_lidar(clone, number, observation) if sensor == 'lidar'
+                  else self.relative_camera(clone, number, observation))
+        self.drop_clone(number)
+        if reason == 'accepted':
+            if sensor == 'lidar':
+                self.last_lidar = self.t
+            else:
+                self.last_camera = self.t
+        return reason
+
+    def relative_lidar(self, clone, number, measurement):
+        old_to_body = clone.rotation.T
+        relative_pos = old_to_body @ (self.pos - clone.position)
+        relative_rot = old_to_body @ self.rot
+        position_error = measurement.position - relative_pos
+        angular_error = log_rotation(measurement.rotation @ relative_rot.T)
+        start = 15 + 6*number
+        h = np.zeros((6, len(self.P)))
+        h[:3, POS] = old_to_body
+        h[:3, start:start+3] = -old_to_body
+        h[:3, start+3:start+6] = skew(relative_pos)
+        h[3:, ATT] = relative_rot
+        h[3:, start+3:start+6] = -I3
+        residual = np.r_[position_error, angular_error]
+        if measurement.projection is not None:
+            residual = measurement.projection @ residual
+            h = measurement.projection @ h
+        accepted = self.observe(residual, h, measurement.covariance, NIS_LIMIT[len(residual)])
+        return 'accepted' if accepted else 'innovation'
+
+    def relative_camera(self, clone, number, measurement):
+        # The current camera frame sees the displacement of its optical centre.
+        # A monocular edge contributes only the two components of direction.
+        lever = measurement.lever
+        if (not np.isfinite(measurement.direction).all()
+                or not np.isclose(np.linalg.norm(measurement.direction), 1.)
+                or not np.isfinite(lever).all() or not np.isfinite(measurement.sigma)
+                or measurement.sigma <= 0):
+            return 'invalid_direction_or_sigma'
+        current_from_old = self.rot.T @ clone.rotation
+        relative = self.rot.T @ (self.pos - clone.position) - current_from_old @ lever
+        displacement = relative + lever
+        baseline = np.linalg.norm(displacement)
+        if baseline < .05:
+            return 'zero_baseline'
+        direction = displacement / baseline
+        if direction @ measurement.direction <= .25:
+            return 'direction'
+        _, _, basis = np.linalg.svd(measurement.direction.reshape(1, 3))
+        perpendicular = basis[1:]
+        derivative = perpendicular @ (I3 - np.outer(direction, direction)) / baseline
+        start = 15 + 6*number
+        h = np.zeros((3, len(self.P)))
+        h[:, POS] = self.rot.T
+        h[:, ATT] = skew(relative)
+        h[:, start:start+3] = -self.rot.T
+        h[:, start+3:start+6] = current_from_old @ skew(lever)
+        accepted = self.observe(-perpendicular @ direction, derivative @ h,
+                                np.eye(2) * measurement.sigma ** 2, 13.82)
+        return 'accepted' if accepted else 'innovation'
+
+    def observe_landing_height(self, measurement, cfg):
+        if not self.fixed:
+            return 'waiting_fix'
+        reason = measurement.association(self.rot, cfg.gnss_lever_flu_m)
+        if reason != 'associated':
+            return reason
+        z = (self.rot @ measurement.body_point)[2]
+        if (not -.1 <= -z <= measurement.max_agl
+                or not -.5 <= self.pos[2] - measurement.plane_z <= measurement.max_agl + 1.):
+            return 'outside_height_range'
+        predicted, h = self.antenna(measurement.body_point)
+        accepted = self.observe(np.array([measurement.plane_z - predicted[2]]), h[2:3],
+                                np.array([[measurement.variance]]), 10.83)
+        if accepted:
+            self.last_landing_height = self.t
+        return 'accepted' if accepted else 'innovation'
 
     def antenna(self, lever):
         h = np.zeros((3, 15))
@@ -292,14 +451,16 @@ class State:
         twist[:3, VEL] = self.rot.T
         twist[:3, ATT] = skew(body_velocity)
         twist[3:, BG] = -I3
-        twist_cov = twist @ self.P @ twist.T
+        current_covariance = self.P[:15, :15]
+        twist_cov = twist @ current_covariance @ twist.T
         twist_cov[3:, 3:] += gyro_variance * I3
-        return body_velocity, self.imu.rate - self.bg, pose @ self.P @ pose.T, twist_cov
+        return body_velocity, self.imu.rate - self.bg, pose @ current_covariance @ pose.T, twist_cov
 
 
 class Timeline:
     """Bounded checkpoint history. Never advance output past the latest IMU."""
-    PRIORITY = {'imu': 0, 'fix': 1, 'radio': 2}
+    KINDS = ('imu', 'fix', 'radio', 'lidar', 'camera', 'landing_height')
+    PRIORITY = dict(zip(KINDS, range(len(KINDS))))
 
     def __init__(self, settings):
         self.cfg = settings
@@ -317,6 +478,16 @@ class Timeline:
     @property
     def state(self):
         return self.states[-1] if self.states else self.base
+
+    def pose_at(self, stamp):
+        if not self.base.t <= stamp <= self.latest_imu:
+            return None
+        i = bisect_right(self.keys, (stamp, len(self.KINDS))) - 1
+        state = copy.copy(self.states[i] if i >= 0 else self.base)
+        if not state.fixed or stamp - state.imu_t > self.gap_ns:
+            return None
+        state.advance(stamp, self.noise)
+        return state.pos, state.rot
 
     def add(self, kind, stamp, sample):
         self.last_received[kind] = stamp
@@ -344,7 +515,7 @@ class Timeline:
         for outcome in self.outcomes[start:]:
             self.counts.subtract(outcome)
         del self.states[start:], self.outcomes[start:]
-        for j in range(start, bisect_right(self.keys, (self.latest_imu, 2))):
+        for j in range(start, bisect_right(self.keys, (self.latest_imu, len(self.KINDS)))):
             t, priority = self.keys[j]
             state = copy.copy(self.state)
             outcome = self._apply(state, t, priority, self.samples[j])
@@ -359,15 +530,16 @@ class Timeline:
         return True
 
     def _apply(self, s, t, priority, sample):
+        kind = self.KINDS[priority]
         gap = s.imu_t and t - s.imu_t > self.gap_ns
-        if gap and priority != 0:
-            return ['fix/imu_gap' if priority == 1 else 'radio/imu_gap']
+        if gap and kind != 'imu':
+            return [kind + '/imu_gap']
         outcome = []
         if gap:
             s.__dict__.update(State().__dict__)
             outcome.append('imu/gap_reset')
         s.advance(t, self.noise)
-        if priority == 0:
+        if kind == 'imu':
             if not s.fixed:
                 if sample.orientation is not None:
                     s.rot = sample.orientation
@@ -376,7 +548,7 @@ class Timeline:
                     s.static_samples += ((t, sample.rate, sample.force),)
             s.imu, s.imu_t = sample, t
             return outcome
-        if priority == 1:
+        if kind == 'fix':
             elapsed = (t - self.first_imu) * 1e-9
             outage = self.cfg.gnss_outage_s
             if outage and outage[0] <= elapsed < outage[1]:
@@ -384,6 +556,10 @@ class Timeline:
             # Invalid sensor messages are timeline events too, for diagnostics.
             reason = sample if isinstance(sample, str) else s.fix(*sample, self.cfg)
             return ['fix/' + reason]
+        if kind in ('lidar', 'camera'):
+            return [kind + '/' + s.relative_update(kind, sample)]
+        if kind == 'landing_height':
+            return [kind + '/' + s.observe_landing_height(sample, self.cfg)]
         seen = set()
         for link in sample:
             if not link.name or link.name in seen:

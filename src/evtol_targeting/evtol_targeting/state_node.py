@@ -11,6 +11,7 @@ from tf2_ros import TransformBroadcaster
 from evtol_perception_interfaces.msg import ReferenceOrigin, StateStatus
 from .common import args_config, project_path, xyz, put, clone, LATCHED, ns, Health
 from evtol_simulation.runtime import SensorLease
+from evtol_simulation.localization_trace import LocalizationTrace
 
 
 class StateNode(Node):
@@ -18,6 +19,7 @@ class StateNode(Node):
         super().__init__('ego_state_adapter')
         self.lease=SensorLease(dict(backend='airsim',airsim=c['airsim']),'state_adapter')
         self.c=c;self.root='/'+c['namespace'];self.health=Health(self,self.root+'/state')
+        self.latency_trace = LocalizationTrace(self, self.root) if c['state']['source'] == 'fused' else None
         self.origin=None;self.last_ns=0;self.last_wall=None;self.last_state_ns=0
         self.file=project_path(c,c['state']['origin_file'])
         if self.file.exists():self.saved=json.loads(self.file.read_text(encoding='utf8'))
@@ -64,11 +66,19 @@ class StateNode(Node):
         except Exception as exc:self.health.error(exc)
 
     def receive_fused(self,msg):
-        if self.origin is None:return
-        if msg.header.frame_id!='map_enu':
-            self.health.error('Fused input must use the same session map_enu');return
-        try:self.publish_state(msg)
-        except Exception as exc:self.health.error(exc)
+        trace = self.latency_trace
+        received_ns = trace.now_ns() if trace is not None and trace.enabled else None
+        try:
+            if self.origin is None:return
+            if msg.header.frame_id!='map_enu':
+                self.health.error('Fused input must use the same session map_enu');return
+            self.publish_state(msg)
+        except Exception as exc:
+            self.health.error(exc)
+        finally:
+            if received_ns is not None:
+                trace.emit('state_receive', ns(msg.header.stamp), self.origin.session_id if self.origin else '',
+                           observed_ns=received_ns)
 
     def publish_state(self,msg):
         from .common import odom_arrays
@@ -83,6 +93,9 @@ class StateNode(Node):
             self.health.details=dict(state_stamp_age_s=age,reason='stale_state_stamp');return
         self.last_state_ns=t
         self.pub.publish(msg)
+        trace = self.latency_trace
+        if trace is not None and trace.enabled:
+            trace.emit('state_publish', t, self.origin.session_id)
         tf=TransformStamped(header=clone(msg.header),child_frame_id=msg.child_frame_id)
         tf.transform.translation.x=msg.pose.pose.position.x
         tf.transform.translation.y=msg.pose.pose.position.y

@@ -7,14 +7,14 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src/evtol_localization"))
-from evtol_localization.settings import experiment_config, estimator_module
+from evtol_localization.settings import MODULES, experiment_config, estimator_module
 from evtol_localization.metrics import summarize
 
 
 class WorkflowTest(unittest.TestCase):
     def test_config_is_explicit_and_does_not_edit_source(self):
         base = yaml.safe_load((ROOT / "config/targeting.yaml").read_text(encoding="utf-8-sig"))
-        for mode in ("gnss_imu", "gnss_imu_5g", "camera_imu"):
+        for mode in MODULES:
             settings = experiment_config(base, mode, False, False)
             self.assertEqual(settings["state"]["source"], "truth")
             self.assertEqual(settings["localization"]["fiveg_added_sigma_m"], 1.2)
@@ -34,6 +34,21 @@ class WorkflowTest(unittest.TestCase):
         localization = experiment_config(base, "gnss_imu_5g", False, False)["localization"]
         for field, value in base["localization"].items():
             self.assertEqual(localization[field], value)
+
+    def test_landing_requires_known_surface_and_gates_by_mode(self):
+        base = {"state": {}, "localization": {}}
+        mode = "dgnss_imu_5g_lidar_camera"
+        cfg = experiment_config(base, mode, True, False, landing_plane=0., imu_buffer_ms=0.)
+        settings = cfg["localization"]
+        self.assertTrue(settings["landing_height"]["enabled"])
+        self.assertEqual(settings["imu_buffer_ms"], 0.)
+        self.assertEqual(settings["exteroceptive"]["lidar_sigma_scale"], 1.)
+        self.assertFalse(experiment_config(cfg, "dgnss_imu", False, False)
+                         ["localization"]["landing_height"]["enabled"])
+        with self.assertRaises(ValueError):
+            experiment_config(base, "dgnss_imu", False, False, landing_plane=0.)
+        with self.assertRaises(ValueError):
+            experiment_config(base, mode, False, False, imu_buffer_ms=float("nan"))
 
     def test_absolute_error_preserves_bias(self):
         t = np.arange(71, dtype=np.int64) * 100_000_000

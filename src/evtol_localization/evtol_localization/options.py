@@ -1,9 +1,14 @@
 """Validate branch localization settings and migrate earlier console saves."""
 import copy
 import math
+import re
 from dataclasses import asdict
 
 from .absolute import Settings
+
+
+DIFFERENTIAL_MODES = ('dgnss_imu', 'dgnss_imu_5g', 'dgnss_imu_5g_lidar_camera')
+ABSOLUTE_MODES = ('gnss_imu', 'gnss_imu_5g') + DIFFERENTIAL_MODES
 
 
 def filter_defaults():
@@ -17,6 +22,13 @@ def filter_defaults():
 DEFAULTS = dict(enabled=True, mode='gnss_imu', state_source='truth', evaluate=True,
     estimator='absolute', fix_profile='standalone', fiveg_profile='moderate', fiveg_added_sigma_m=1.2,
     absolute=filter_defaults(), vio=dict(keyframe_interval_s=.25, max_image_width=640),
+    imu_buffer_ms=None,
+    exteroceptive=dict(lidar_enabled=True, camera_enabled=True, lidar_topic='lidar/points',
+                       lidar_sigma_scale=1., camera_sigma_scale=1.,
+                       lidar_keyframe_interval_s=.2, camera_keyframe_interval_s=.25,
+                       camera_max_image_width=640),
+    landing_height=dict(enabled=False, topic='navigation/lidar/points', plane_z_enu_m=None, pad_xy_enu_m=None,
+                        max_agl_m=5., sigma_m=.15),
     # Retained as a conservative downstream scan/braking budget, not a filter wait.
     reorder_s=.24, stale_s=.30,
     gnss_fault=dict(enabled=False, time_base='flight', default_mode='normal',
@@ -54,7 +66,7 @@ def options(value=None):
     value['absolute'] = absolute
     d = copy.deepcopy(DEFAULTS)
     for k, v in value.items():
-        if k in ('gnss_fault', 'absolute', 'vio'):
+        if k in ('gnss_fault', 'absolute', 'vio', 'exteroceptive', 'landing_height'):
             if not isinstance(v, dict):
                 raise ValueError('Invalid localization.' + k)
             d[k].update(v)
@@ -63,7 +75,7 @@ def options(value=None):
     for k in ('enabled', 'evaluate'):
         if type(d[k]) is not bool:
             raise ValueError('Invalid localization.' + k)
-    if d['mode'] not in ('gnss_imu', 'gnss_imu_5g', 'camera_imu'):
+    if d['mode'] not in (*ABSOLUTE_MODES, 'camera_imu'):
         raise ValueError('Invalid localization.mode')
     # Accept the previously saved selector only to migrate it. No legacy backend remains.
     if d['estimator'] not in ('legacy', 'absolute', 'vio'):
@@ -94,6 +106,7 @@ def options(value=None):
             or type(width) is not int or not 96 <= width <= 2048):
         raise ValueError('Invalid localization.vio timing or resolution')
 
+    validate_aiding(d)
     f=d['gnss_fault']
     if set(f)!=set(DEFAULTS['gnss_fault']) or type(f['enabled']) is not bool:raise ValueError('Invalid GNSS fault parameters')
     if f['time_base'] not in ('flight','session') or f['default_mode'] not in ('normal','dropout'):raise ValueError('Invalid GNSS fault time base/default')
@@ -107,6 +120,46 @@ def options(value=None):
         b=s['bias_enu_m']
         if not isinstance(b,list) or len(b)!=3 or not all(isinstance(x,(int,float)) and not isinstance(x,bool) and math.isfinite(x) and abs(x)<=10000 for x in b):raise ValueError('Invalid GNSS fault bias')
     return d
+
+
+def validate_aiding(settings):
+    buffer_ms = settings['imu_buffer_ms']
+    if buffer_ms is not None and (type(buffer_ms) not in (int, float) or not 0 <= buffer_ms <= 500):
+        raise ValueError('imu_buffer_ms must be between 0 and 500 ms')
+    ext = settings['exteroceptive']
+    height = settings['landing_height']
+    for key in ('exteroceptive', 'landing_height'):
+        if set(settings[key]) != set(DEFAULTS[key]):
+            raise ValueError('Unknown fields in localization.' + key)
+    for enabled in (ext['lidar_enabled'], ext['camera_enabled'], height['enabled']):
+        if type(enabled) is not bool:
+            raise ValueError('Sensor enable flags must be boolean')
+    for topic in (ext['lidar_topic'], height['topic']):
+        if not isinstance(topic, str) or not re.fullmatch(r'(?:[a-zA-Z_]\w*/)*[a-zA-Z_]\w*', topic):
+            raise ValueError('Use a relative ROS sensor topic')
+    for value in (ext['lidar_keyframe_interval_s'], ext['camera_keyframe_interval_s'],
+                  height['max_agl_m'], height['sigma_m']):
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            raise ValueError('Aiding intervals, range and sigma must be finite and positive')
+    width = ext['camera_max_image_width']
+    if type(width) is not int or not 96 <= width <= 2048:
+        raise ValueError('Invalid camera_max_image_width')
+    for name in ('lidar_sigma_scale', 'camera_sigma_scale'):
+        scale = ext[name]
+        if type(scale) not in (int, float) or not math.isfinite(scale) or scale < 1.:
+            raise ValueError(name + ' must be finite and at least one')
+    plane = height['plane_z_enu_m']
+    if plane is not None and (type(plane) not in (int, float) or not math.isfinite(plane)):
+        raise ValueError('Invalid landing surface ENU elevation')
+    pad = height['pad_xy_enu_m']
+    if pad is not None and (not isinstance(pad, (list, tuple)) or len(pad) != 2 or
+                            any(type(x) not in (int, float) or not math.isfinite(x) for x in pad)):
+        raise ValueError('pad_xy_enu_m must contain two finite ENU coordinates')
+    if (height['enabled'] and settings['mode'] == 'dgnss_imu_5g_lidar_camera'
+            and ext['lidar_enabled'] and ext['lidar_topic'] == height['topic']):
+        raise ValueError('Use independent scans for odometry and landing height')
+    if height['enabled'] and (plane is None or settings['mode'] not in DIFFERENTIAL_MODES[1:]):
+        raise ValueError('Landing height requires a surveyed plane_z_enu_m and differential GNSS + 5G mode')
 
 
 def fault_at(config, elapsed):

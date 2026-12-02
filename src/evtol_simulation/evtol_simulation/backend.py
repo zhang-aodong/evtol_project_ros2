@@ -80,7 +80,7 @@ class MockBackend:
 
 
 class AirSimBackend:
-    def __init__(self, config, kind):
+    def __init__(self, config, kind, trace_now_ns=None):
         self.c, self.kind = config, kind
         connection = config['airsim']
         self.rpc = AirSimRPC(connection['host'], connection['port'], connection['timeout_s'])
@@ -115,12 +115,12 @@ class AirSimBackend:
         elif kind == 'imu':
             if config['imu'].get('transport','rpc')=='shared_memory':
                 self.imu_sampler=SharedMemoryImu('AirSimImu_'+self.vehicle+'_'+config['imu']['name'],
-                    config['rates']['imu'],float(config['imu'].get('buffer_latency_s',.1)))
+                    config['rates']['imu'],float(config['imu'].get('buffer_latency_s',.1)),trace_now_ns)
             else:
                 self.imu_sampler = BufferedImu(self._read_imu,
                     latency=float(config['imu'].get('buffer_latency_s', .05)),
                     poll_interval=1./max(400., config['rates']['imu']*8),
-                    close_timeout=connection['timeout_s']+2.)
+                    close_timeout=connection['timeout_s']+2., trace_now_ns=trace_now_ns)
         elif kind == 'radio' and config['source']['five_g_a']['los']['enabled']:
             self.home()
             self.los_rpc = AirSimRPC(connection['host'], connection['port'],

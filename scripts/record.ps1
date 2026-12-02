@@ -10,6 +10,7 @@ $qosFile = Join-Path $projectRoot 'src\evtol_bringup\config\bag_qos.yaml'
   /drone1/camera/rgb/image_raw /drone1/camera/rgb/camera_info `
   /drone1/camera/semantic/image /drone1/camera/semantic/camera_info /drone1/camera/semantic/class_ids `
   /drone1/lidar/points /drone1/imu/data /drone1/gnss/fix /drone1/gnss/raw_observations `
+  /drone1/gnss/differential_fix /drone1/gnss/differential_observations /drone1/navigation/lidar/points /drone1/localization/latency_trace `
   /drone1/ground_truth/odometry /drone1/five_ga/observations `
   /simulation/reference_origin /simulation/geodetic_reference /drone1/state/odometry /drone1/ground_truth/local_odometry `
   /drone1/localization/odometry /drone1/localization/status /drone1/localization/metrics `
