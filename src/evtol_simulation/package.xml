@@ -10,6 +10,7 @@
   <exec_depend>std_msgs</exec_depend><exec_depend>tf2_ros</exec_depend>
   <exec_depend>builtin_interfaces</exec_depend><exec_depend>tf2_msgs</exec_depend>
   <exec_depend>evtol_sim_interfaces</exec_depend><exec_depend>python3-numpy</exec_depend>
+  <exec_depend>evtol_perception_interfaces</exec_depend>
   <exec_depend>python3-yaml</exec_depend><exec_depend>ament_index_python</exec_depend>
   <exec_depend>python3-opencv</exec_depend>
   <exec_depend>evtol_sensor_native</exec_depend>

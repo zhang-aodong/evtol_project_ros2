@@ -94,6 +94,11 @@ gnss_raw:
   ambiguity_min_cycles: 10000
   ambiguity_max_cycles: 80000
   pseudorange_sigma_m: 1.0
+  # Ratios of differential-code sigma to the standalone pseudorange sigma.
+  differential_noise_scale_by_mode:
+    dgnss_imu: 0.65
+    dgnss_imu_5g: 0.50
+    dgnss_imu_5g_lidar_camera: 0.50
   carrier_phase_sigma_cycles: 0.01
   doppler_sigma_hz: 0.2
   snr_sigma_dbhz: 1.5

@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([Parameter(Mandatory=$true)][string]$PluginDirectory, [switch]$Apply)
+param([Parameter(Mandatory=$true)][string]$PluginDirectory, [switch]$Apply, [switch]$ImuOnly)
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $PluginDirectory = (Resolve-Path -LiteralPath $PluginDirectory).Path
@@ -8,8 +8,26 @@ if (-not (Test-Path -LiteralPath (Join-Path $PluginDirectory 'AirSim.uplugin')))
 }
 $support = Join-Path $root 'ue_support'
 $manifest = Get-Content -LiteralPath "$support\manifest.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($ImuOnly) {
+    $manifest = @($manifest | Where-Object { $_.path -eq 'Source/UnrealSensors/UnrealImuSensor.cpp' })
+    if ($manifest.Count -ne 1) { throw 'Missing native IMU source in the deployment manifest.' }
+}
 $changed = @()
 $backup = Join-Path $PluginDirectory ('evtol_sensor_backup_' + (Get-Date -Format 'yyyyMMdd_HHmmss_fff'))
+$sourceCodePage = [Text.Encoding]::GetEncoding(28591)
+function Read-CanonicalSensorSource([string]$Path) {
+    # Latin-1 is a reversible byte-to-character mapping. Normalize only line
+    # endings because Git can check out source files as LF or CRLF.
+    $sourceCodePage.GetString([IO.File]::ReadAllBytes($Path)).Replace("`r`n", "`n")
+}
+function Get-SensorSourceDigest([string]$Content) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        [BitConverter]::ToString($sha.ComputeHash($sourceCodePage.GetBytes($Content))).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+}
 foreach ($entry in $manifest) {
     $relative = $entry.path.Replace('/', '\')
     $source = [IO.Path]::GetFullPath((Join-Path $support $relative))
@@ -17,10 +35,13 @@ foreach ($entry in $manifest) {
     if (-not $target.StartsWith($PluginDirectory+'\') -or -not $source.StartsWith($support+'\')) {
         throw 'Manifest path escapes expected directory.'
     }
-    if ((Get-FileHash -LiteralPath $source).Hash.ToLower() -ne $entry.sha256) {
+    $content = Read-CanonicalSensorSource $source
+    if ((Get-SensorSourceDigest $content) -ne $entry.sha256 -and
+            (Get-SensorSourceDigest ($content.Replace("`n", "`r`n"))) -ne $entry.sha256) {
         throw "Bundled source checksum mismatch: $relative"
     }
-    $matches = (Test-Path -LiteralPath $target) -and ((Get-FileHash -LiteralPath $target).Hash.ToLower() -eq $entry.sha256)
+    $matches = (Test-Path -LiteralPath $target) -and
+        [string]::Equals((Read-CanonicalSensorSource $target), $content, [StringComparison]::Ordinal)
     if (-not $matches) {
         $changed += $relative
         if ($Apply) {

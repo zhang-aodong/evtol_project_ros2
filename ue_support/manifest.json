@@ -89,7 +89,7 @@
     },
     {
         "path":  "Source/UnrealSensors/UnrealImuSensor.cpp",
-        "sha256":  "592827c74e5b9d66be91a873ad56b888cd77058b4b23541f3f77f9ab2906ef08"
+        "sha256":  "b69cb74195d5440b31a6a3744ea0328654a1b2a411de3c4f02d6c065afe3d42d"
     },
     {
         "path":  "Source/UnrealSensors/UnrealImuSensor.h",

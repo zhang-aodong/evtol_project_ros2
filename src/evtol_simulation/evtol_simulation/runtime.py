@@ -44,11 +44,12 @@ class BufferedImu:
     native samples are decimated; consumed samples are never reused or stamped.
     This is a bounded in-process queue, not a UE shared-memory transport.
     """
-    def __init__(self, query, latency=.05, poll_interval=.00125, close_timeout=5.):
+    def __init__(self, query, latency=.05, poll_interval=.00125, close_timeout=5., trace_now_ns=None):
         if not 0. <= latency <= .5 or poll_interval <= 0.:
             raise ValueError('Invalid IMU buffering/poll interval')
         self.query, self.latency, self.poll_interval = query, latency, poll_interval
         self.close_timeout = close_timeout
+        self.trace_now_ns = trace_now_ns
         self.lock, self.stop = threading.Lock(), threading.Event()
         self.samples = deque(maxlen=1024)
         self.last_ns = 0
@@ -87,6 +88,8 @@ class BufferedImu:
                 begun = time.perf_counter()
                 try:
                     ns, data = self.query()
+                    if self.trace_now_ns is not None:
+                        data['_latency_imu_acquired_ns'] = self.trace_now_ns()
                     self.store(time.perf_counter(), ns, data)
                     delay = max(0., self.poll_interval-(time.perf_counter()-begun))
                 except Exception as exc:

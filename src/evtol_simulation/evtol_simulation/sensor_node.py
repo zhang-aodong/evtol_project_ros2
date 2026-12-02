@@ -23,10 +23,11 @@ from .configuration import load, KINDS
 from .backend import AirSimBackend, MockBackend
 from .coordinates import NED_ENU, FRD_FLU, vector, orientation, extrinsic, quaternion_matrix
 from .gnss_model import GnssRawSimulator, geodetic_to_ecef, ned_to_ecef_delta
-from .fix_error import StandaloneFixError, fix_fields
-from .radio_model import FiveGASimulator, FiveGAState
+from .fix_error import StandaloneFixError, displace_fix, fix_fields
+from .radio_model import DEFAULT_FIVEG_ADDED_SIGMA_M, FiveGASimulator, FiveGAState
 from .runtime import TimerResolution, RateGate, SensorLease, AcquisitionWait
 from .semantic import SemanticDecoder
+from .localization_trace import LocalizationTrace
 
 
 def stamp(ns):
@@ -51,6 +52,7 @@ class SensorNode(Node):
         self.c, self.kind = config, kind
         self.frames = config['frames']
         self.prefix = '/' + config['namespace'].strip('/')
+        self.imu_trace = LocalizationTrace(self, self.prefix) if kind == 'imu' else None
         self.count = self.errors = self.duplicates = self.regressions = 0
         self.last_stamp = self.first_stamp = 0
         self.last_wall = None
@@ -77,6 +79,8 @@ class SensorNode(Node):
         localization = config.get('localization', {})
         self.localization = localization if localization.get('enabled', False) else {}
         self.fix_error = None
+        self.differential_origin = None
+        self.differential_model = None
         self.home_pub = None
         self.home_published = False
         if kind == 'gnss' and self.localization:
@@ -88,6 +92,11 @@ class SensorNode(Node):
             self.home_pub = self.create_publisher(NavSatFix, self.prefix + '/gnss/home',
                 QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                            durability=DurabilityPolicy.TRANSIENT_LOCAL))
+            if self.localization.get('mode', '').startswith('dgnss_'):
+                from evtol_perception_interfaces.msg import ReferenceOrigin
+                self.create_subscription(ReferenceOrigin, '/simulation/reference_origin',
+                    self.on_differential_origin, QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                                                            durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.rate_gate = RateGate(config['rates']['imu'], recover_phase=True) if kind == 'imu' and config['backend'] == 'airsim' else None
         self.base = self.frames['base']
         if kind == 'truth':
@@ -154,7 +163,12 @@ class SensorNode(Node):
             if self.rate_gate and not self.rate_gate.ready(time.perf_counter()):
                 return
             if self.backend is None:
-                self.backend = (MockBackend if self.c['backend'] == 'mock' else AirSimBackend)(self.c, self.kind)
+                if self.c['backend'] == 'mock':
+                    self.backend = MockBackend(self.c, self.kind)
+                elif self.imu_trace is not None and self.imu_trace.enabled:
+                    self.backend = AirSimBackend(self.c, self.kind, trace_now_ns=self.imu_trace.now_ns)
+                else:
+                    self.backend = AirSimBackend(self.c, self.kind)
                 if self.kind == 'camera':
                     self.backend.realtime_camera_callback = self.emit_realtime_camera
             begun = time.perf_counter()
@@ -162,6 +176,8 @@ class SensorNode(Node):
             captured = time.perf_counter()
             if sample is None:
                 return
+            trace = self.imu_trace
+            dequeue_ns = trace.now_ns() if trace is not None and trace.enabled else None
             ns, data = sample
             if ns <= 0:
                 raise ValueError('Missing acquisition timestamp')
@@ -173,6 +189,7 @@ class SensorNode(Node):
                 raise ValueError('Simulation clock reset; restart bridge after UE reset')
             getattr(self, 'emit_' + self.kind)(ns, data)
             wall = time.perf_counter()
+            published_ns = trace.now_ns() if dequeue_ns is not None else None
             with self.timing_lock:
                 self.timings.append(((captured-begun)*1000, (wall-captured)*1000))
                 self.recent.append(wall)
@@ -182,6 +199,16 @@ class SensorNode(Node):
                 self.first_stamp, self.first_wall = ns, wall
             self.last_stamp, self.last_wall = ns, wall
             self.count += 1
+            if dequeue_ns is not None:
+                source = ('mock' if self.c['backend'] == 'mock'
+                          else 'airsim_' + self.c['imu'].get('transport', 'rpc'))
+                sampled_ns = data.get('_latency_imu_source_ns')
+                if sampled_ns is not None:
+                    trace.emit('source_sample', ns, observed_ns=sampled_ns, source=source)
+                trace.emit('bridge_acquire', ns, observed_ns=data.get('_latency_imu_acquired_ns', dequeue_ns),
+                           source=source)
+                trace.emit('bridge_dequeue', ns, observed_ns=dequeue_ns, source=source)
+                trace.emit('imu_publish', ns, observed_ns=published_ns, source=source)
         except Exception as exc:
             self.errors += 1
             self.last_error = f'{type(exc).__name__}: {exc}'
@@ -288,13 +315,15 @@ class SensorNode(Node):
         msg.position_covariance = covariance
         msg.position_covariance_type = NavSatFix.COVARIANCE_TYPE_APPROXIMATED
         self.publish('gnss/fix', msg)
-        if self.c['source']['gnss_raw']['enabled']:
+        settings = self.c['source']['gnss_raw']
+        if not settings['enabled'] and self.differential_origin is None:
+            return
+        truth_ns, kin = self.backend.truth()
+        if settings['enabled']:
             home = self.backend.home()
             origin = geodetic_to_ecef(home['latitude'], home['longitude'], home['altitude'])
             if self.gnss_model is None:
-                self.gnss_model = GnssRawSimulator(home['latitude'], home['longitude'], origin,
-                                                  self.c['source']['gnss_raw'])
-            truth_ns, kin = self.backend.truth()
+                self.gnss_model = GnssRawSimulator(home['latitude'], home['longitude'], origin, settings)
             # Native GPS has a 200 ms latency. Raw synthetic observations are a
             # separate truth-driven sensor, timestamped at their own epoch.
             pos = origin + ned_to_ecef_delta(vector(kin['position']), home['latitude'], home['longitude'])
@@ -304,6 +333,61 @@ class SensorNode(Node):
                                    sequence=self.count, synthetic=True)
             raw.observations = [GnssObservation(**o) for o in observations]
             self.publish('gnss/raw_observations', raw)
+        if self.differential_origin is not None:
+            epoch = self.differential_epoch_message((truth_ns, kin))
+            if epoch is not None:
+                from .differential_ros import differential_fix
+                self.publish('gnss/differential_observations', epoch)
+                self.publish('gnss/differential_fix', differential_fix(epoch))
+
+    def on_differential_origin(self, origin):
+        point = origin.source_origin_enu
+        reference = (origin.session_id, origin.header.stamp.sec * 1_000_000_000 +
+                     origin.header.stamp.nanosec, (point.x, point.y, point.z))
+        if (not reference[0] or reference[1] <= 0 or not np.isfinite(reference[2]).all()
+                or origin.source_frame != self.frames['world']):
+            self.get_logger().warning('Ignoring invalid differential GNSS session origin')
+            return
+        if reference != self.differential_origin:
+            self.differential_origin = reference
+            self.differential_model = None
+
+    def differential_epoch_message(self, truth):
+        from evtol_sim_interfaces.msg import DifferentialGnssObservation, DifferentialGnssObservations
+        from .differential_gnss import DifferentialGnssSimulator
+
+        time_ns, kinematics = truth
+        session_id, start_ns, source_enu_m = self.differential_origin
+        if time_ns < start_ns:
+            return None
+        model = self.differential_model
+        if model is not None and model.last_ns is not None and time_ns <= model.last_ns:
+            return None
+        home = self.backend.home()
+        geodetic_home = tuple(home[key] for key in ('latitude', 'longitude', 'altitude'))
+        if model is None:
+            base = displace_fix(*geodetic_home, source_enu_m)
+            model = DifferentialGnssSimulator(base, self.c['source']['gnss_raw'],
+                                              mode=self.localization['mode'])
+            self.differential_model = model
+        attitude_frd = kinematics['orientation']
+        rotation = quaternion_matrix([attitude_frd[key] for key in ('x_val', 'y_val', 'z_val', 'w_val')])
+        antenna_ned = (vector(kinematics['position']) +
+                       rotation @ np.asarray(self.c['gnss']['xyz_frd_m'], dtype=float))
+        rover = displace_fix(*geodetic_home, NED_ENU @ antenna_ned)
+        observations = model.simulate_epoch(time_ns, rover)
+        latitude, longitude, altitude = model.base_geodetic
+        epoch = DifferentialGnssObservations(header=header(time_ns, self.frames['gnss']),
+            sequence=self.count, session_id=session_id, synthetic=True,
+            base_latitude_deg=latitude, base_longitude_deg=longitude, base_altitude_m=altitude)
+        for observation in observations:
+            sample = DifferentialGnssObservation(prn=observation.prn,
+                base_pseudorange_m=observation.base_pseudorange_m,
+                rover_pseudorange_m=observation.rover_pseudorange_m,
+                residual_sigma_m=observation.residual_sigma_m)
+            xyz(sample.satellite_enu_m, observation.satellite_enu_m)
+            epoch.observations.append(sample)
+        return epoch
 
     def emit_truth(self, ns, data):
         p = NED_ENU @ vector(data['position'])
@@ -325,7 +409,7 @@ class SensorNode(Node):
             self.radio_model = FiveGASimulator(settings, los,
                 cache_los=not bool(getattr(self.backend, 'los_cache', None)),
                 profile=self.localization.get('fiveg_profile', 'native'),
-                added_sigma_m=self.localization.get('fiveg_added_sigma_m', 1.2))
+                added_sigma_m=self.localization.get('fiveg_added_sigma_m', DEFAULT_FIVEG_ADDED_SIGMA_M))
         state = FiveGAState(self.count, ns, 0. if not self.first_stamp else (ns-self.first_stamp)*1e-9,
                             'simulation', vector(data['position']), vector(data['linear_velocity']))
         msg = FiveGObservations(header=header(ns, self.frames['world']), sequence=self.count, synthetic=True)

@@ -2,6 +2,8 @@
 
 三种模式都在 ROS 2 中按观测时间在线更新。前两组使用同一套 GNSS Fix、IMU 和误差状态卡尔曼滤波器；第二组再逐站融合 5G-A 测距。第三组只使用前视图像、相机内参和 IMU，以静止起点建立局部坐标。
 
+三种新增绝对定位模式使用原点基站的伪距差分，支持五源定位、降落测高和精度 / 延时试验。运行和回放命令见[差分定位测试说明](differential-navigation-acceptance.md)。
+
 ## 当前生效的算法与配置
 
 本次定位分支 `feat/ego-localization-a00130d` 从主框架提交 `a00130d4a768c7e4e1ce6fc577083a8b9f7098dd` 创建。控制台、ROS launch 和录包回放按所选模式启动下表中的节点。
@@ -12,7 +14,7 @@
 | `gnss_imu_5g` | 同一分支 ESKF，额外逐站融合 5G-A | 同上 |
 | `camera_imu` | `evtol_localization.vio_node` | 局部 `/drone1/localization/vio/odometry` |
 
-默认配置保持定位开启，算法默认采用该分支参数。GNSS/5G 仿真观测误差配置采用分支的 `fix_profile: standalone`、`fiveg_profile: moderate`、额外测距标准差 `fiveg_added_sigma_m: 1.2`；`absolute.min_rsrp_dbm: -32`。standalone 包含 GNSS 漂移和白噪声；moderate 包含额外测距噪声、指定基站失链和 NLOS 偏置。设为 `native` 可单独关闭对应观测退化，定位算法仍使用该分支。
+默认配置开启定位。GNSS 使用 `fix_profile: standalone` 模拟漂移和白噪声。5G-A 使用 `fiveg_profile: moderate`，额外测距白噪声标准差 `fiveg_added_sigma_m` 为 0.48 m，强信号视距链路的合成标准差约 0.50 m。该配置也模拟指定基站失链和 NLOS 偏置。滤波器使用 `absolute.min_rsrp_dbm: -32` 的信号门限。设为 `native` 可单独关闭对应观测退化。
 
 只需按原方式启动，无需额外选择新增实现：
 
@@ -74,7 +76,7 @@ ros2 run evtol_localization accuracy --mode $mode --seconds 90 --output "reports
 | GNSS+IMU+5G-A | 0.887 m，绝对 | 0.473 / 0.784 m |
 | Camera+IMU | 3.669 m，整段拟合航向与平移后，单位尺度 | 0.735 / 2.452 m |
 
-第二组从会话开始给每条测距独立叠加标准差 **1.2 m** 的白噪声，并保留原测距误差、指定基站的非视距偏差和失链时段。本分支在正式配置的信号门限 −32 dBm 下得到 0.887 m。早期离线脚本使用 −120 dBm，在同一组带噪观测上得到 1.002 m。
+上述历史回放的第二组从会话开始给每条测距独立叠加标准差 **1.2 m** 的白噪声，并保留原测距误差、指定基站的非视距偏差和失链时段。该次回放在信号门限 −32 dBm 下得到 0.887 m。早期离线脚本使用 −120 dBm，在同一组带噪观测上得到 1.002 m。
 
 Camera+IMU 在 299 个候选关键帧中有 242 帧通过视觉更新，最长输出间隔为 3.66 s。局部里程计在悬停、弱纹理或转弯中可能暂停发布。历史数据的相对位移指标只使用连续输出段。在线评估器采用首个共同位姿对齐航向和平移，保留单位尺度，并同时给出有效真值历元比例与 1 s / 5 s 相对位移误差；它与上表的整段对齐方法不同。IMU 断档或时钟回退后 VIO 会重新静止初始化，并在新的 `vio_odom_epoch_*` 坐标系输出，需重新启动评估器以单独统计该段。
 

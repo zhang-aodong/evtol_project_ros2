@@ -6,11 +6,13 @@ import struct
 
 HEADER=struct.Struct('<IHHIIQ40x')
 SLOT=struct.Struct('<qQQ10d24x')
+SLOT_QPC=struct.Struct('<QQ')
+SLOT_QPC_OFFSET=104
 MAGIC=0x554D4945
 
 
 class SharedMemoryImu:
-    def __init__(self,name,rate,latency=.1):
+    def __init__(self,name,rate,latency=.1,trace_now_ns=None):
         if os.name!='nt':raise RuntimeError('IMU shared memory requires native Windows')
         self.api=ctypes.WinDLL('kernel32',use_last_error=True)
         self.api.OpenFileMappingW.argtypes=[ctypes.c_ulong,ctypes.c_bool,ctypes.c_wchar_p]
@@ -31,6 +33,7 @@ class SharedMemoryImu:
         self.last_id=0;self.last_ns=0;self.target=None
         self.samples=deque();self.overruns=0
         self.buffered_sim_age_s=0.;self.resyncs=0;self.skipped_samples=0
+        self.trace_now_ns=trace_now_ns
 
     def _drain(self):
         latest=ctypes.c_uint64.from_address(self.address+16).value
@@ -46,7 +49,8 @@ class SharedMemoryImu:
             address=self.address+HEADER.size+(frame%1024)*SLOT.size
             before=ctypes.c_int64.from_address(address).value
             if before&1:break
-            record=SLOT.unpack(ctypes.string_at(address,SLOT.size))
+            slot=ctypes.string_at(address,SLOT.size)
+            record=SLOT.unpack(slot)
             after=ctypes.c_int64.from_address(address).value
             if before!=after or after&1 or record[1]!=frame:break
             ns=record[2]
@@ -54,7 +58,13 @@ class SharedMemoryImu:
             self.last_id=frame
             if ns==self.last_ns:continue
             self.last_ns=ns
-            self.samples.append((ns,record[3:]))
+            values=record[3:]
+            if self.trace_now_ns is not None:
+                acquired_ns=self.trace_now_ns()
+                ticks,frequency=SLOT_QPC.unpack_from(slot,SLOT_QPC_OFFSET)
+                sampled_ns=(ticks*1_000_000_000//frequency) if ticks and frequency else None
+                values+=sampled_ns,acquired_ns
+            self.samples.append((ns,values))
 
     def read(self,now=None):
         self._drain()
@@ -66,6 +76,12 @@ class SharedMemoryImu:
             self.skipped_samples+=max(0,(self.last_ns-self.latency-self.target)//self.period)
             self.target=self.last_ns-self.latency
             self.resyncs+=1
+        if self.samples[0][0]>self.target:
+            # The scheduled slot was empty. Move to the next real sample
+            # and still wait until it has aged past the configured watermark.
+            next_stamp=self.samples[0][0]
+            self.skipped_samples+=(next_stamp-self.target+self.period-1)//self.period
+            self.target=next_stamp
         # A bounded delay covers native physics catch-up. Stamps and noisy sensor
         # values are original; samples are neither interpolated nor repeated.
         if self.last_ns-self.latency<self.target:return None
@@ -77,8 +93,11 @@ class SharedMemoryImu:
         ns,values=selected
         self.buffered_sim_age_s=(self.last_ns-ns)*1e-9
         def vector(values):return dict(zip(('x_val','y_val','z_val'),values))
-        return ns,dict(orientation=dict(vector(values[:3]),w_val=values[3]),
-                       angular_velocity=vector(values[4:7]),linear_acceleration=vector(values[7:10]))
+        data=dict(orientation=dict(vector(values[:3]),w_val=values[3]),
+                  angular_velocity=vector(values[4:7]),linear_acceleration=vector(values[7:10]))
+        if len(values)>10:
+            data['_latency_imu_source_ns'],data['_latency_imu_acquired_ns']=values[10:]
+        return ns,data
 
     def close(self):
         if self.address:self.api.UnmapViewOfFile(self.address);self.address=None

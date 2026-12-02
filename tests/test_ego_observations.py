@@ -135,15 +135,20 @@ class EgoObservationTests(unittest.TestCase):
         moderate = FiveGASimulator(self.radio, profile='moderate')
         differences = []
         original_noise = []
+        strong_link_errors = []
         # Sample outside the scheduled stress windows, isolating white noise.
         for i in range(1000):
             state = self.state(90 + i / 10)
             for a, b in zip(native.simulate_epoch(state), moderate.simulate_epoch(state)):
                 self.assertEqual(b.is_los, 1)
-                self.assertAlmostEqual(b.range_sigma_m**2, a.range_sigma_m**2 + 1.2**2)
+                self.assertAlmostEqual(b.range_sigma_m**2, a.range_sigma_m**2 + .48**2)
                 original_noise.append(a.measured_range_m - a.true_range_m)
                 differences.append(b.measured_range_m - a.measured_range_m)
-        self.assertAlmostEqual(np.std(differences), 1.2, delta=.05)
+                if a.range_sigma_m == .15:
+                    strong_link_errors.append(b.measured_range_m - b.true_range_m)
+        self.assertGreater(len(strong_link_errors), 100)
+        self.assertAlmostEqual(np.std(strong_link_errors), .50, delta=.025)
+        self.assertAlmostEqual(np.std(differences), .48, delta=.025)
         self.assertLess(abs(np.corrcoef(differences, original_noise)[0, 1]), .05)
 
 

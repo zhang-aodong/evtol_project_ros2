@@ -14,6 +14,9 @@ import numpy as np
 
 LosChecker = Callable[[np.ndarray, np.ndarray], bool]
 
+# Combined with a 0.15 m strong-link range sigma, this gives 0.503 m.
+DEFAULT_FIVEG_ADDED_SIGMA_M = 0.48
+
 # Times are simulation seconds since this radio stream's first acquisition.
 _D1_OUTAGES = {"gNB6": (20., 55.), "gNB3": (55., 75.), "gNB5": (35., 43.)}
 _D1_NLOS = {"gNB2": (30., 46., 0.), "gNB4": (60., 76., 1.)}
@@ -63,7 +66,7 @@ class FiveGASimulator:
         cache_los: bool = True,
         *,
         profile: str = "native",
-        added_sigma_m: float = 1.2,
+        added_sigma_m: float = DEFAULT_FIVEG_ADDED_SIGMA_M,
     ) -> None:
         self.settings = settings
         self.los_checker = los_checker
