@@ -26,7 +26,7 @@ class DifferentialSolution:
 class DifferentialGnssSimulator:
     """Both receivers observe the same satellites at the same simulation epoch."""
 
-    def __init__(self, base_geodetic, settings):
+    def __init__(self, base_geodetic, settings, *, mode=None):
         self.base_geodetic = tuple(base_geodetic)
         latitude, longitude, _ = base_geodetic
         self.settings = settings
@@ -48,7 +48,8 @@ class DifferentialGnssSimulator:
         self.rover_clock = nominal_clock + self.rover_rng.normal(0., 10.)
         self.base_clock_drift = self.base_rng.normal(0., .03)
         self.rover_clock_drift = self.rover_rng.normal(0., .03)
-        self.residual_sigma_m = .5 * float(settings['pseudorange_sigma_m'])
+        scale = settings.get('differential_noise_scale_by_mode', {}).get(mode, .5)
+        self.residual_sigma_m = float(scale) * float(settings['pseudorange_sigma_m'])
         if not np.isfinite(self.residual_sigma_m) or self.residual_sigma_m <= 0.:
             raise ValueError('Differential GNSS code sigma must be positive')
         self.receiver_sigma_m = self.residual_sigma_m / np.sqrt(2.)

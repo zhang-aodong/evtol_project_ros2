@@ -46,24 +46,34 @@ class DifferentialGnssTests(unittest.TestCase):
         assert solve_differential(codes) is None
 
 
-    def test_simulated_code_noise_is_half_the_legacy_sigma_after_differencing(self):
+    def test_simulated_differential_code_noise_matches_each_mode(self):
         from evtol_simulation.differential_gnss import DifferentialGnssSimulator
 
         config = load(ROOT / 'src' / 'evtol_simulation' / 'config' / 'simulation.yaml')
         legacy = config['source']['gnss_raw']
-        simulator = DifferentialGnssSimulator((47.6, -122.1, 140.), legacy)
+        base = (47.6, -122.1, 140.)
         rover_enu = np.array([5., -8., 12.])
-        rover = displace_fix(*simulator.base_geodetic, rover_enu)
-        geometric_errors = []
-        for epoch in range(400):
-            codes = simulator.simulate_epoch(1_000_000_000 + epoch * 100_000_000, rover)
-            values = np.array([code.rover_pseudorange_m - code.base_pseudorange_m
-                               - (np.linalg.norm(code.satellite_enu_m - rover_enu)
-                                  - np.linalg.norm(code.satellite_enu_m)) for code in codes])
-            assert len(codes) >= 5
-            assert all(code.residual_sigma_m == 0.5 for code in codes)
-            geometric_errors.extend(values - values.mean())
-        assert 0.43 < np.std(geometric_errors) < 0.53
+        rover = displace_fix(*base, rover_enu)
+        for mode, sigma in [('dgnss_imu', .65), ('dgnss_imu_5g', .5),
+                            ('dgnss_imu_5g_lidar_camera', .5)]:
+            with self.subTest(mode=mode):
+                simulator = DifferentialGnssSimulator(base, legacy, mode=mode)
+                squared_errors, degrees_of_freedom = 0., 0
+                for epoch in range(400):
+                    codes = simulator.simulate_epoch(1_000_000_000 + epoch * 100_000_000, rover)
+                    values = np.array([code.rover_pseudorange_m - code.base_pseudorange_m
+                                       - (np.linalg.norm(code.satellite_enu_m - rover_enu)
+                                          - np.linalg.norm(code.satellite_enu_m)) for code in codes])
+                    self.assertGreaterEqual(len(codes), 5)
+                    self.assertTrue(all(code.residual_sigma_m == sigma for code in codes))
+                    # Remove this epoch's common receiver clock before measuring code noise.
+                    squared_errors += np.sum((values - values.mean()) ** 2)
+                    degrees_of_freedom += len(codes) - 1
+                self.assertAlmostEqual(np.sqrt(squared_errors / degrees_of_freedom), sigma, delta=.025)
+
+        previous_settings = dict(legacy)
+        del previous_settings['differential_noise_scale_by_mode']
+        self.assertEqual(DifferentialGnssSimulator(base, previous_settings, mode='dgnss_imu').residual_sigma_m, .5)
 
 
     @unittest.skipUnless(find_spec('rclpy') and find_spec('evtol_sim_interfaces'),
@@ -100,6 +110,8 @@ class DifferentialGnssTests(unittest.TestCase):
             assert 'gnss/raw_observations' not in sensor.pubs
             epoch = sensor.differential_epoch_message(sensor.backend.truth())
             serialized = deserialize_message(serialize_message(epoch), DifferentialGnssObservations)
+            self.assertTrue(serialized.observations)
+            self.assertTrue(all(code.residual_sigma_m == .65 for code in serialized.observations))
             np.testing.assert_allclose([serialized.base_latitude_deg, serialized.base_longitude_deg,
                                         serialized.base_altitude_m], expected_base, atol=1e-7)
             fix = differential_fix(serialized)

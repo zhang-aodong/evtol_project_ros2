@@ -367,7 +367,8 @@ class SensorNode(Node):
         geodetic_home = tuple(home[key] for key in ('latitude', 'longitude', 'altitude'))
         if model is None:
             base = displace_fix(*geodetic_home, source_enu_m)
-            model = DifferentialGnssSimulator(base, self.c['source']['gnss_raw'])
+            model = DifferentialGnssSimulator(base, self.c['source']['gnss_raw'],
+                                              mode=self.localization['mode'])
             self.differential_model = model
         attitude_frd = kinematics['orientation']
         rotation = quaternion_matrix([attitude_frd[key] for key in ('x_val', 'y_val', 'z_val', 'w_val')])

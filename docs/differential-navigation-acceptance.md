@@ -20,9 +20,13 @@ git merge origin/feat/differential-navigation
 | 3 | `dgnss_imu_5g` | 在任务 2 上逐站融合原有 5G-A 测距，可加 `-LandingPlaneZEnuM` 测试降落对地高度 |
 | 1 | `dgnss_imu_5g_lidar_camera` | 在任务 3 上增加点云帧间配准和单目前向图像的帧间平移方向。两路独立做质量检查 |
 
-仿真配置的单站原始伪距标准差为 1 m。新模式把双站差分后的随机测距标准差设为 0.5 m，两端分别生成独立白噪声和钟差，共用每颗卫星的缓变误差。原始配对观测和带完整协方差的差分解分别发布到 `gnss/differential_observations` 和 `gnss/differential_fix`。五源模式的 `localization.exteroceptive.lidar_sigma_scale` 和 `camera_sigma_scale` 默认均为 1。增大某一路的值即可降低该路观测权重。
+单站原始伪距标准差为 1 m。实时仿真根据定位模式设置双站差分后的伪距噪声标准差。任务 2（仅差分 GNSS + IMU）取 0.65 m，任务 3 和任务 1 均取 0.50 m。可在 [source_parameters.yaml](../src/evtol_simulation/config/source_parameters.yaml) 的 `gnss_raw.differential_noise_scale_by_mode` 调整各模式相对于单站伪距标准差的倍数。两端分别生成独立白噪声和钟差，共用每颗卫星的缓变误差。原始配对观测的 `residual_sigma_m` 保存本次使用的差分伪距标准差，解算器据此计算位置协方差。原始观测和差分解分别发布到 `gnss/differential_observations` 和 `gnss/differential_fix`。
+
+五源模式的 `localization.exteroceptive.lidar_sigma_scale` 和 `camera_sigma_scale` 默认均为 1。增大某一路的值即可降低该路观测权重。
 
 ## 用同一录包对照三种模式
+
+同包回放使用录制时生成的伪距和差分解。例如，用 0.50 m 的五源包回放三种模式时，三组的 GNSS 输入都为 0.50 m，适合单独评估加入 5G-A 或视觉、点云的收益。要比较各组的默认噪声配置，请用同一航线分别以 `dgnss_imu` 和 `dgnss_imu_5g` 启动采集，记录两组的实际噪声设置。
 
 先在差分五源模式下录一趟完整起降，使用项目原有的 AirSim 启动流程和同一份场景配置。另开终端运行 `.\scripts\record.ps1 -Output bags\landing01`，或在控制台导入 `config/collection.differential.json`。检查录包中实际有差分解、IMU、5G-A、前向 RGB 及 CameraInfo、原始点云、导航点云、静态 TF、原点、飞行状态和同步真值。
 
