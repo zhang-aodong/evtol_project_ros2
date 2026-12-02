@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 8,
   "ue": {
     "editor": "D:\\Software\\Epic\\UE_4.27\\Engine\\Binaries\\Win64\\UE4Editor.exe",
     "project": "D:\\Software\\UEproject\\MyProject 4.27\\MyProject 4.27\\MyProject.uproject",
@@ -771,10 +771,14 @@
   },
   "sensors": {
     "horizontal_fov_deg": 70,
-    "imgsz": 960
+    "imgsz": 1536,
+    "width": 1152,
+    "height": 1536,
+    "max_hz": 15
   },
   "experiment": {
-    "radius_m": 20,
+    "radius_m": 10,
+    "region": "front_hemisphere",
     "association_gate_m": 3,
     "evidence_s": 0.3,
     "window_s": 10,
@@ -801,10 +805,10 @@
   },
   "dynamic": {
     "enabled": true,
-    "horizon_s": 3,
+    "horizon_s": 1,
     "step_s": 0.1,
     "ego_radius_m": 0.5,
-    "clearance_m": 1,
+    "clearance_m": 0.3,
     "min_size_m": [
       1,
       1,
@@ -821,5 +825,88 @@
     "log_errors": false,
     "log_follow": true,
     "profile_default_distance_m": 100
+  },
+  "localization": {
+    "enabled": true,
+    "mode": "gnss_imu_5g",
+    "state_source": "truth",
+    "evaluate": true,
+    "estimator": "absolute",
+    "fix_profile": "standalone",
+    "fiveg_profile": "moderate",
+    "fiveg_added_sigma_m": 1.2,
+    "absolute": {
+      "history_s": 0.5,
+      "max_imu_gap_s": 0.25,
+      "accel_noise_density": 0.08,
+      "gyro_noise_density": 0.005,
+      "accel_bias_walk": 0.003,
+      "gyro_bias_walk": 0.0002,
+      "gnss_sigma_floor_m": 0.2,
+      "gnss_max_sigma_m": 100,
+      "gnss_unknown_sigma_m": 5,
+      "gnss_nis_max": 16.27,
+      "range_sigma_floor_m": 0.2,
+      "range_nis_max": 10.83,
+      "min_rsrp_dbm": -32,
+      "gnss_lever_flu_m": [
+        0,
+        0,
+        0
+      ],
+      "radio_lever_flu_m": [
+        0,
+        0,
+        0
+      ],
+      "gnss_outage_s": [],
+      "stationary_start": false
+    },
+    "vio": {
+      "keyframe_interval_s": 0.25,
+      "max_image_width": 640
+    },
+    "reorder_s": 0.24,
+    "stale_s": 0.3,
+    "gnss_fault": {
+      "enabled": false,
+      "time_base": "flight",
+      "default_mode": "normal",
+      "segments": [
+        {
+          "start_s": 40,
+          "end_s": 60,
+          "mode": "dropout",
+          "bias_enu_m": [
+            0,
+            0,
+            0
+          ]
+        }
+      ]
+    }
+  },
+  "raw_emergency": {
+    "enabled": true,
+    "radius_m": 2,
+    "escape_speed_mps": 1.5,
+    "self_exclusion_m": 0.25,
+    "max_range_rate_mps": 12,
+    "range_history_s": 0.25,
+    "release_margin_m": 0.4,
+    "release_hold_s": 0.5
+  },
+  "warnings": {
+    "lidar_radius_m": 5,
+    "lidar_enable_agl_m": 5,
+    "self_exclusion_m": 0.3,
+    "ground_column_radius_m": 1,
+    "ground_min_points": 3,
+    "ground_max_age_s": 2,
+    "fusion_radius_m": 10,
+    "prediction_horizon_s": 3,
+    "prediction_step_s": 0.5,
+    "max_measurement_age_s": 0.3,
+    "target_success_rate": 0.9
   }
 }

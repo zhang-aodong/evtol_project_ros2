@@ -14,6 +14,7 @@ from evtol_simulation.camera_ring import SharedMemoryCameraReader
 from evtol_simulation.runtime import TimerResolution
 from .vision_node import ModelClient
 from .common import args_config, Health, LATEST, header
+from .surround_stitch import stitch_views, project_box_xyxy
 
 
 class SurroundVision(Node):
@@ -28,6 +29,7 @@ class SurroundVision(Node):
             self.labels=self.create_publisher(CompressedImage,root+'/semantic_ids/compressed',LATEST)
         self.exposure=self.create_publisher(String,root+'/exposure',LATEST)
         self.rgb=self.create_publisher(CompressedImage,root+'/rgb/compressed',LATEST)
+        self.rgb_tiles=self.create_publisher(CompressedImage,root+'/rgb_tiles/compressed',LATEST)
         self.preview=self.create_publisher(CompressedImage,root+('/detections_preview/compressed' if self.detect else '/semantic_preview/compressed'),LATEST)
         self.health=Health(self,'/'+c['namespace']+'/surround_vision')
         self.stop=threading.Event();self.client=None;self.readers=[]
@@ -70,6 +72,9 @@ class SurroundVision(Node):
                 age=(self.get_clock().now().nanoseconds-last)*1e-9
                 if age>self.s['max_age_s']:self.health.dropped+=1;continue
                 self.exposure.publish(String(data=json.dumps(dict(stamp_ns=last))))
+                # Keep the tile mosaic for the detector. The visualization
+                # stream below uses calibrated pixel-level stitching instead
+                # of placing three independent images side by side.
                 mosaic=np.empty((h*rows,w*cols,3),np.uint8)
                 for i,f in enumerate(frames):
                     mosaic[(i//cols)*h:(i//cols+1)*h,(i%cols)*w:(i%cols+1)*w]=np.frombuffer(f.bgr_bytes,np.uint8).reshape(h,w,3)
@@ -86,24 +91,42 @@ class SurroundVision(Node):
                         views=len(frames),backend=self.client.info.get('backend','torch'),boxes=len(boxes),drone_boxes=sum(b['class_id']==6 for b in boxes))
                     images=[]
                     if time.monotonic()-last_preview>=1/self.s.get('preview_hz',5.):
-                        annotated=mosaic.copy()
+                        width=int(self.s.get('preview_width',1536))
+                        focal=w/(2*np.tan(np.radians(self.s['horizontal_fov_deg'])/2))
+                        yaws=[v['rpy_deg'][2] for v in self.s['cameras']]
+                        span=np.radians(max(yaws)-min(yaws)+self.s['horizontal_fov_deg'])
+                        stitched=stitch_views(
+                            [np.frombuffer(f.bgr_bytes,np.uint8).reshape(h,w,3) for f in frames],
+                            w,h,self.s['horizontal_fov_deg'],self.s['cameras'],
+                            output_width=width,output_height=max(1,round(h*width/(focal*span))),
+                            blend_px=max(32,w//12))
+                        annotated=stitched.copy()
                         for b in boxes:
-                            i=b['view_index'];x1,y1,x2,y2=b['xyxy'];dx,dy=(i%cols)*w,(i//cols)*h
-                            p=(round(x1)+dx,round(y1)+dy);q=(round(x2)+dx,round(y2)+dy)
+                            pbox=project_box_xyxy(b['xyxy'],b['view_index'],w,
+                                                   self.s['horizontal_fov_deg'],self.s['cameras'],
+                                                   stitched.shape[1],height=h,output_height=stitched.shape[0])
+                            x1,y1,x2,y2=pbox
+                            p=(round(x1),round(y1));q=(round(x2),round(y2))
                             cv2.rectangle(annotated,p,q,(0,255,80),2)
-                            cv2.putText(annotated,'drone %.2f'%b['confidence'],(p[0],max(dy+14,p[1]-4)),
+                            cv2.putText(annotated,'drone %.2f'%b['confidence'],(p[0],max(14,p[1]-4)),
                                 cv2.FONT_HERSHEY_SIMPLEX,.5,(0,255,80),1,cv2.LINE_AA)
-                        images=[(self.rgb,mosaic),(self.preview,annotated)]
+                        images=[(self.rgb,stitched),(self.preview,annotated)]
                 else:
                     mask=prediction
                     self.publish_semantics(mask,last,seq,ms,frames)
                     palette=np.array([[0,0,0],[6,108,153],[191,105,112],[72,121,89],[64,225,190],[59,190,206],[36,13,81]],np.uint8)
-                    images=[(self.rgb,mosaic),(self.preview,palette[np.clip(mask,0,6)])]
+                    stitched=stitch_views(
+                        [np.frombuffer(f.bgr_bytes,np.uint8).reshape(h,w,3) for f in frames],
+                        w,h,self.s['horizontal_fov_deg'],self.s['cameras'])
+                    images=[(self.rgb,stitched),(self.preview,palette[np.clip(mask,0,6)])]
                 for pub,im in images:
                     width=int(self.s.get('preview_width',1536))
                     if im.shape[1]>width:im=cv2.resize(im,(width,round(im.shape[0]*width/im.shape[1])),interpolation=cv2.INTER_AREA)
                     ok,jpg=cv2.imencode('.jpg',im,[cv2.IMWRITE_JPEG_QUALITY,75])
                     if ok:pub.publish(CompressedImage(header=header(last,self.c['namespace']+'/surround_mosaic'),format='jpeg',data=jpg.tobytes()))
+                if self.rgb_tiles.get_subscription_count():
+                    ok,jpg=cv2.imencode('.jpg',mosaic,[cv2.IMWRITE_JPEG_QUALITY,75])
+                    if ok:self.rgb_tiles.publish(CompressedImage(header=header(last,self.c['namespace']+'/surround_tiles'),format='jpeg',data=jpg.tobytes()))
                 if images:last_preview=time.monotonic()
                 self.stop.wait(max(0,1/self.s['max_hz']-(time.perf_counter()-begun)))
         except Exception as exc:self.health.error(exc)

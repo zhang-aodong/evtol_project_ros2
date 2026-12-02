@@ -46,7 +46,7 @@ export function mountConsole(host, transport) {
   <section data-page="localization" hidden>
   <div class="card"><h2>自机多源融合定位</h2><div class="row">
   <label class="check"><input type="checkbox" data-bind="localization.enabled">启用自机定位</label>
-  <label>在线模式<select data-bind="localization.mode"><option value="gnss_imu">GNSS + IMU</option><option value="gnss_imu_5g">GNSS + IMU + 逐站 5G-A</option><option value="camera_imu">Camera + IMU（局部 VIO）</option></select></label>
+  <label>定位算法模式（3种）<select data-bind="localization.mode"><option value="gnss_imu">GNSS + IMU</option><option value="gnss_imu_5g">GNSS + IMU + 逐站 5G-A</option><option value="camera_imu">Camera + IMU（局部 VIO）</option></select></label>
   <label>下游状态来源<select data-bind="localization.state_source"><option value="truth">真值控制，融合旁路评价</option><option value="fused">融合定位控制</option></select></label>
   <label class="check"><input type="checkbox" data-bind="localization.evaluate">独立真值误差评价</label></div>
   <p>定位算法统一使用 origin/feat/ego-localization。GNSS 两种模式输出会话 ENU，复用下方 3D/X/Y/Z 误差曲线；Camera+IMU 输出独立局部 VIO，不可直接用于 ENU 融合控制，请使用 accuracy 工具评价。修改后需重启 ROS 生效。</p>
