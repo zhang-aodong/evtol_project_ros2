@@ -82,6 +82,12 @@ $env:EVTOL_LOCALIZATION_ACCEPTANCE_RUN = 'landing-001'
 
 0 ms 是要在目标机复测的 IMU 历史环设定。此前默认缓冲约 100 ms。分别观察采样覆盖、定位连续性和延时，记录最终实际使用的参数。可用同一份 bag 复核不同模式的精度，实时延时应逐模式重新采集。
 
+## 前两组的播发至解算延时
+
+`dgnss_imu` 和 `dgnss_imu_5g` 默认使用 `--latency-metric publish_to_solution`。对每条融合里程计，使用估计器记录的 `imu_stamp_ns` 匹配实际采用的 IMU 样本。在同机单调钟上，用融合里程计发布调用返回的时刻减去该 IMU 发布调用返回的时刻。计时包括 ROS 传输与融合解算，采集桥排队发生在此窗口之前。
+
+离线复算时，将下例中的 `--latency-endpoint state_receive` 换为 `--latency-metric publish_to_solution`。原端到端验收仍可显式指定相应终点。结果 JSON 中的 `start_stage` 和 `endpoint` 标识实际起止事件。
+
 ## 确认终端下降区间并评分
 
 从已对齐的任务阶段记录、飞行剖面及触地证据确定本次完整终端下降的起点和触地时刻，均使用原始 ROS 历元的整数纳秒。证据文件包含真值轨迹及网关阶段。网关进入 `landing` 时可能已经完成航路下降，可用网关确认触地的 `landed` 时刻作结束标记，并独立确认完整下降起点。外部控制飞行可提供独立确认的起飞、触地和下降边界，使用 `--flight-start-ns` 与 `--flight-end-ns` 替代 `--flight-window`。
@@ -103,6 +109,6 @@ ros2 run evtol_localization accuracy --mode $mode --evidence-input "reports/$run
 - **终端下降**使用独立确认的完整下降窗，统计 Up 有符号误差，阈值为严格小于 0.5 m 的 2σ，同时查看有符号均值和绝对误差 P95，以辨别系统偏差。各输出保留样本数和覆盖率。
 - **时间连续性**只有参考数据包完备覆盖区间首尾、窗口内无超过设定间隔的真值或估计缺口、每个真值历元都有可接受的估计配对时，才参与通过判定。差分组默认允许的参考和估计最大间隔均为 0.15 s。超大间隙不插值。
 - **端到端延时**用 UE IMU 样本产生时的 QPC 到所选终点的同机单调钟时间差。每个输出按估计器实际使用的 IMU 历元合并，仿真时间用于历元匹配。报告计数、覆盖率、P50/P95/P99、最大值及达到或超过 30 ms 的次数。完整窗口的每条匹配输出都需严格小于 30 ms。
-- `state_publish` 测到融合适配器发布控制状态，需要 `-UseFusedState`。`state_receive` 测到融合适配器实际收到里程计。默认 `downstream_receive` 测到独立验收进程收到估计器发布的里程计。`estimator_publish` 测到估计器的本地发布调用返回。
+- `state_publish` 测到融合适配器发布控制状态，需要 `-UseFusedState`。`state_receive` 测到融合适配器实际收到里程计。`downstream_receive` 测到独立验收进程收到估计器发布的里程计。`estimator_publish` 测到估计器的本地发布调用返回。
 - 带 QPC 的 Windows 原生 IMU 环提供源采样时间。兼容老插件和 RPC 的记录可统计桥接首次读取至终点时差。缺少原生源采样时间的输出列为源时间覆盖不足。仿真钟仍可用于状态历元年龄诊断。相同运行 ID 的原实时证据可离线复算，bag 回放显示的是回放运行本身的时间行为。
 - `within_limit` 给出已有样本的数值比较，`eligible` 给出完整性检查结论。`acceptance_passed` 需要三个条件同时通过。`--require-pass` 使条件未达到时返回退出码 2，JSON 仍会保存。完成测量前先保留结果、证据和对应的配置文件。

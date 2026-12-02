@@ -49,8 +49,11 @@ def main(args=None):
     parser.add_argument("--max-truth-gap-s", type=float, default=.15)
     parser.add_argument("--max-estimate-gap-s", type=float)
     parser.add_argument("--latency-run", help="Unique live run ID set in EVTOL_LOCALIZATION_ACCEPTANCE_RUN.")
-    parser.add_argument("--latency-endpoint", default="downstream_receive", choices=ENDPOINTS,
-                        help="Default: independent acceptance observer receives estimator odometry.")
+    latency_options = parser.add_mutually_exclusive_group()
+    latency_options.add_argument("--latency-metric", choices=["publish_to_solution"],
+                                 help="Time from IMU publish return to fused odometry publish return.")
+    latency_options.add_argument("--latency-endpoint", choices=ENDPOINTS,
+                                 help="Select the endpoint for UE source-sample latency.")
     parser.add_argument("--latency-events", type=Path, help="Save raw, accepted trace messages as NDJSON.")
     evidence = parser.add_mutually_exclusive_group()
     evidence.add_argument("--evidence-output", type=Path, help="Save captured trajectories, phase and latency evidence.")
@@ -233,11 +236,16 @@ def main(args=None):
     if latency is not None:
         start, end = flight_window or (None, None)
         observed_flight = scores.get("full_trajectory", {})
+        publish_to_solution = (opts.latency_metric == "publish_to_solution" or
+                               (opts.latency_endpoint is None and opts.mode in ("dgnss_imu", "dgnss_imu_5g")))
+        endpoint = "estimator_publish" if publish_to_solution else (opts.latency_endpoint or "downstream_receive")
         latency_scores = latency.summarize(
-            opts.latency_endpoint, start, end,
+            endpoint, start, end,
             window_verified=observed_flight.get("truth_covers_window_boundaries", False)
             and bool(flight_window) and not failures,
             max_output_gap_s=max_estimate_gap,
+            start_stage="imu_publish" if publish_to_solution else "source_sample",
+            observed_epochs=(row[0] for row in tracks[1]) if publish_to_solution else (),
         )
         if opts.latency_events:
             opts.latency_events.parent.mkdir(parents=True, exist_ok=True)

@@ -60,10 +60,11 @@ class LatencyAudit:
         if previous != event:
             self.conflicts += 1
 
-    def summarize(self, endpoint, start_ns, end_ns, window_verified=False, max_output_gap_s=.15):
+    def summarize(self, endpoint, start_ns, end_ns, window_verified=False, max_output_gap_s=.15,
+                  start_stage="source_sample", observed_epochs=()):
         outputs = self.events['estimator_publish']
         destinations = self.events[endpoint]
-        epochs = sorted(stamp for stamp in set(outputs) | set(destinations)
+        epochs = sorted(stamp for stamp in set(outputs) | set(destinations) | set(observed_epochs)
                         if (start_ns is None or start_ns <= stamp) and (end_ns is None or stamp <= end_ns))
         spans = {
             'source_to_endpoint': [], 'bridge_to_endpoint': [],
@@ -96,7 +97,14 @@ class LatencyAudit:
             if isinstance(bridge.get('source'), str):
                 source_types.add(bridge['source'])
             endpoint_wall = destination['wall_ns']
-            if source.get('source') == SOURCE == bridge.get('source'):
+            if start_stage == 'imu_publish':
+                if imu_published:
+                    duration = endpoint_wall - imu_published['wall_ns']
+                    if duration >= 0:
+                        spans['source_to_endpoint'].append(duration)
+                    else:
+                        invalid_interval += 1
+            elif source.get('source') == SOURCE == bridge.get('source'):
                 duration = endpoint_wall - source['wall_ns']
                 if source['wall_ns'] <= bridge['wall_ns'] <= endpoint_wall:
                     spans['source_to_endpoint'].append(duration)
@@ -128,7 +136,7 @@ class LatencyAudit:
             'output_gaps': sum(gap > max_output_gap_s for gap in intervals),
             'missing_endpoint_epochs': missing,
             'missing_estimator_lineage_epochs': incomplete,
-            'missing_native_source_epochs': expected - source_count,
+            ('missing_imu_publish_epochs' if start_stage == 'imu_publish' else 'missing_native_source_epochs'): expected - source_count,
             'invalid_source_intervals': invalid_interval,
             'multiple_sessions': len(sessions) > 1,
             'rejected_clock_events': self.rejected_clock_events,
@@ -139,7 +147,7 @@ class LatencyAudit:
         within_limit = at_or_above_limit == 0 if source_count else None
         eligible = not any(issues.values())
         return dict(
-            endpoint=endpoint, endpoint_description=ENDPOINTS[endpoint], source_clock='same-host monotonic',
+            start_stage=start_stage, endpoint=endpoint, endpoint_description=ENDPOINTS[endpoint], source_clock='same-host monotonic',
             strict_limit_ms=LIMIT_NS / 1_000_000., expected_output_epochs=expected,
             window_start_ns=start_ns, window_end_ns=end_ns,
             output_boundary_gap_s=boundary_gap_s,
