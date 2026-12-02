@@ -24,6 +24,8 @@ git merge origin/feat/differential-navigation
 
 五源模式的 `localization.exteroceptive.lidar_sigma_scale` 和 `camera_sigma_scale` 默认均为 1。增大某一路的值即可降低该路观测权重。
 
+联合定位和五源模式默认使用 `moderate` 5G-A 配置。强信号视距链路的基础测距白噪声标准差为 0.15 m，额外独立白噪声 `localization.fiveg_added_sigma_m` 为 0.48 m，合成标准差约 0.503 m，与这两组的差分伪距 0.50 m 接近。弱信号链路按信号强度使用更大的标准差，非视距偏置和失链按原场景生成。滤波器读取每条观测的 `range_sigma_m`。旧录包保留采集时的测距和标准差。若使用之前保存的实验配置，检查其中是否显式保留了旧值 1.2 m。
+
 ## 用同一录包对照三种模式
 
 同包回放使用录制时生成的伪距和差分解。例如，用 0.50 m 的五源包回放三种模式时，三组的 GNSS 输入都为 0.50 m，适合单独评估加入 5G-A 或视觉、点云的收益。要比较各组的默认噪声配置，请用同一航线分别以 `dgnss_imu` 和 `dgnss_imu_5g` 启动采集，记录两组的实际噪声设置。

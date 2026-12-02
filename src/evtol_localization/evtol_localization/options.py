@@ -4,6 +4,7 @@ import math
 import re
 from dataclasses import asdict
 
+from evtol_simulation.radio_model import DEFAULT_FIVEG_ADDED_SIGMA_M
 from .absolute import Settings
 
 
@@ -20,7 +21,8 @@ def filter_defaults():
 
 
 DEFAULTS = dict(enabled=True, mode='gnss_imu', state_source='truth', evaluate=True,
-    estimator='absolute', fix_profile='standalone', fiveg_profile='moderate', fiveg_added_sigma_m=1.2,
+    estimator='absolute', fix_profile='standalone', fiveg_profile='moderate',
+    fiveg_added_sigma_m=DEFAULT_FIVEG_ADDED_SIGMA_M,
     absolute=filter_defaults(), vio=dict(keyframe_interval_s=.25, max_image_width=640),
     imu_buffer_ms=None,
     exteroceptive=dict(lidar_enabled=True, camera_enabled=True, lidar_topic='lidar/points',

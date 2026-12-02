@@ -24,7 +24,7 @@ from .backend import AirSimBackend, MockBackend
 from .coordinates import NED_ENU, FRD_FLU, vector, orientation, extrinsic, quaternion_matrix
 from .gnss_model import GnssRawSimulator, geodetic_to_ecef, ned_to_ecef_delta
 from .fix_error import StandaloneFixError, displace_fix, fix_fields
-from .radio_model import FiveGASimulator, FiveGAState
+from .radio_model import DEFAULT_FIVEG_ADDED_SIGMA_M, FiveGASimulator, FiveGAState
 from .runtime import TimerResolution, RateGate, SensorLease, AcquisitionWait
 from .semantic import SemanticDecoder
 from .localization_trace import LocalizationTrace
@@ -409,7 +409,7 @@ class SensorNode(Node):
             self.radio_model = FiveGASimulator(settings, los,
                 cache_los=not bool(getattr(self.backend, 'los_cache', None)),
                 profile=self.localization.get('fiveg_profile', 'native'),
-                added_sigma_m=self.localization.get('fiveg_added_sigma_m', 1.2))
+                added_sigma_m=self.localization.get('fiveg_added_sigma_m', DEFAULT_FIVEG_ADDED_SIGMA_M))
         state = FiveGAState(self.count, ns, 0. if not self.first_stamp else (ns-self.first_stamp)*1e-9,
                             'simulation', vector(data['position']), vector(data['linear_velocity']))
         msg = FiveGObservations(header=header(ns, self.frames['world']), sequence=self.count, synthetic=True)

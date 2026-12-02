@@ -17,7 +17,7 @@ class WorkflowTest(unittest.TestCase):
         for mode in MODULES:
             settings = experiment_config(base, mode, False, False)
             self.assertEqual(settings["state"]["source"], "truth")
-            self.assertEqual(settings["localization"]["fiveg_added_sigma_m"], 1.2)
+            self.assertEqual(settings["localization"]["fiveg_added_sigma_m"], .48)
             self.assertTrue(estimator_module(settings).endswith(
                 "vio_node" if mode == "camera_imu" else "absolute_node"))
         self.assertEqual(base["state"]["source"], "truth")

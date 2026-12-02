@@ -296,7 +296,7 @@ localization:
       - 0.0
   fix_profile: standalone
   fiveg_profile: moderate
-  fiveg_added_sigma_m: 1.2
+  fiveg_added_sigma_m: 0.48
   absolute:
     min_rsrp_dbm: -32.0
   vio: {}
